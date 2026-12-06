@@ -120,7 +120,8 @@ export function mirrorWithdrawalExistsSql() {
 
 /**
  * EXISTS predicate: a `cancel` row for the classified withdrawal — same
- * account, merchant and amount, arriving within CANCEL_WINDOW after it.
+ * account, merchant and amount (original currency + amount for a foreign
+ * row), arriving within CANCEL_WINDOW after it.
  * Correlates the same way as `mirrorWithdrawalExistsSql`. Not one-to-one: one
  * cancel voids every identical payment in the window, which only matters for
  * same-amount repeat purchases at one merchant where just one was refunded.
@@ -132,10 +133,25 @@ export function cancelledSql() {
       AND cancel.type = 'cancel'
       AND cancel.account_name = ${transactions.accountName}
       AND cancel.merchant = ${transactions.merchant}
-      AND cancel.amount = ${transactions.amount}
+      AND ${sameAmountSql("cancel")}
       AND cancel.transacted_at BETWEEN ${transactions.transactedAt}
         AND ${transactions.transactedAt} + interval '${sql.raw(CANCEL_WINDOW)}'
   )`;
+}
+
+/**
+ * `alias` carries the same amount as the classified row. A foreign-currency
+ * row is matched on its original currency and amount: a cancel converted at a
+ * later day's rate has a different KRW amount than the payment it voids.
+ */
+function sameAmountSql(alias: "cancel") {
+  const a = sql.raw(alias);
+  return sql`CASE
+    WHEN ${transactions.originalCurrency} IS NULL
+      THEN ${a}.original_currency IS NULL AND ${a}.amount = ${transactions.amount}
+    ELSE ${a}.original_currency = ${transactions.originalCurrency}
+      AND ${a}.original_amount = ${transactions.originalAmount}
+  END`;
 }
 
 /**

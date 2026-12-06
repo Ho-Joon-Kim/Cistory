@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { isPersonalTransfer, parseTossNotification } from "./parser";
+import {
+  isPersonalTransfer,
+  matchForeignTitle,
+  parseAnyTossNotification,
+  parseForeignTossNotification,
+  parseTossNotification,
+} from "./parser";
 
 describe("parseTossNotification", () => {
   it("parses a basic withdrawal (계좌 → 가맹점)", () => {
@@ -285,5 +291,176 @@ describe("isPersonalTransfer", () => {
 
   it("does not flag rows without a raw title", () => {
     expect(isPersonalTransfer({})).toBe(false);
+  });
+});
+
+describe("parseForeignTossNotification", () => {
+  const card = "토스뱅크 체크카드";
+
+  it("parses a foreign card payment and strips the foreign balance", () => {
+    expect(
+      parseForeignTossNotification("1,428 JPY 결제", `${card} | YOKOHAMAAKARENGA 잔액 42,436 JPY`)
+    ).toEqual({
+      type: "withdrawal",
+      currency: "JPY",
+      originalAmount: 1428,
+      merchant: "YOKOHAMAAKARENGA",
+      accountName: card,
+      isSelfTransfer: false,
+      isAtmWithdrawal: false,
+    });
+  });
+
+  it.each([
+    ["SHINYOKOHAMA RAMEN MUS 잔액 30,000 JPY", "SHINYOKOHAMA RAMEN MUS"],
+    ["SQ*BAR SHINJUKU WHISKY 잔액 1,200 JPY", "SQ*BAR SHINJUKU WHISKY"],
+    ["D MEGA DONQUIJOTE SHIB 잔액 9 JPY", "D MEGA DONQUIJOTE SHIB"],
+    // Late settlement of a 결제 예약: no balance at all.
+    ["BAR LIVET", "BAR LIVET"],
+  ])("keeps a multi-word merchant: %s", (body, merchant) => {
+    expect(parseForeignTossNotification("13,700 JPY 결제", `${card} | ${body}`)?.merchant).toBe(
+      merchant
+    );
+  });
+
+  it("collapses a multi-line merchant and reads decimal amounts", () => {
+    const parsed = parseForeignTossNotification(
+      "2,562.50 HKD 결제",
+      `${card} | EFTPAY*HAKDEI\nKOWLOON BAY\n잔액 1,234.56 HKD`
+    );
+    expect(parsed).toMatchObject({
+      currency: "HKD",
+      originalAmount: 2562.5,
+      merchant: "EFTPAY*HAKDEI KOWLOON BAY",
+    });
+  });
+
+  it("parses an overseas ATM withdrawal as cash spending", () => {
+    expect(
+      parseForeignTossNotification("10,000 JPY 출금", `${card} 해외 ATM | 계좌 잔액 48,264 JPY`)
+    ).toEqual({
+      type: "withdrawal",
+      currency: "JPY",
+      originalAmount: 10000,
+      merchant: "해외 ATM",
+      accountName: card,
+      isSelfTransfer: false,
+      isAtmWithdrawal: true,
+    });
+  });
+
+  it("parses a deposit from a person into the 외화통장", () => {
+    expect(parseForeignTossNotification("2,000.00 HKD 입금", "김철수 → 내 외화통장")).toEqual({
+      type: "deposit",
+      currency: "HKD",
+      originalAmount: 2000,
+      merchant: "김철수",
+      accountName: "내 외화통장",
+      isSelfTransfer: false,
+      isAtmWithdrawal: false,
+    });
+  });
+
+  it("flags a foreign deposit from myself as a self-transfer", () => {
+    expect(
+      parseForeignTossNotification("100 USD 입금", "홍길동 → 내 외화통장", { myName: "홍길동" })
+        ?.isSelfTransfer
+    ).toBe(true);
+  });
+
+  it("parses a foreign payment cancellation as a cancel row", () => {
+    expect(
+      parseForeignTossNotification(
+        "1,428 JPY 결제 취소",
+        `${card} | YOKOHAMAAKARENGA 잔액 43,864 JPY`
+      )
+    ).toMatchObject({
+      type: "cancel",
+      currency: "JPY",
+      originalAmount: 1428,
+      merchant: "YOKOHAMAAKARENGA",
+    });
+  });
+
+  it("skips pending (결제 예약) and failed (결제 실패) payments", () => {
+    expect(
+      parseForeignTossNotification(
+        "13,700 JPY 결제 예약",
+        "토스뱅크 체크카드로 BAR LIVET에서 쓴 돈은 나중에 출금될 거예요."
+      )
+    ).toBeNull();
+    expect(
+      parseForeignTossNotification(
+        "18,940 JPY 결제 실패",
+        `${card} | NARITAKUUKOU 외화통장의 잔액이 부족해요.`
+      )
+    ).toBeNull();
+    expect(matchForeignTitle("13,700 JPY 결제 예약")).toEqual({
+      currency: "JPY",
+      originalAmount: 13700,
+      action: "결제 예약",
+    });
+  });
+
+  it("parses an unknown but well-formed currency code (conversion decides support)", () => {
+    expect(parseForeignTossNotification("12.50 XYZ 결제", `${card} | SHOP`)).toMatchObject({
+      currency: "XYZ",
+      originalAmount: 12.5,
+    });
+  });
+
+  it.each([
+    ["내 JPY 알림", ""],
+    ["외화통장 쓰는 법", "…"],
+    ["토스로 해외에서 결제하기", ""],
+    ["자동 환전", "10,000 JPY를 샀어요"],
+    ["1,000 jpy 결제", `${card} | SHOP`],
+    ["1,000 KRW 결제", `${card} | SHOP`],
+    ["1,428 JPY 결제", "토스뱅크 체크카드 YOKOHAMA"],
+    ["10,000 JPY 출금", `${card} | 계좌 잔액 1 JPY`],
+    ["0 JPY 결제", `${card} | SHOP`],
+  ])("ignores noise and malformed shapes: %s", (title, text) => {
+    expect(parseForeignTossNotification(title, text)).toBeNull();
+  });
+
+  it("leaves KRW notifications to the KRW parser", () => {
+    expect(parseForeignTossNotification("13,900원 결제", "토스페이머니 | 가게")).toBeNull();
+    expect(parseTossNotification("1,428 JPY 결제", `${card} | SHOP`)).toBeNull();
+  });
+});
+
+describe("parseAnyTossNotification", () => {
+  it("returns KRW results unchanged and tags foreign ones", () => {
+    expect(parseAnyTossNotification("6,900원 출금", "내 토스뱅크 통장 → 쿠팡")).toEqual({
+      kind: "krw",
+      tx: {
+        type: "withdrawal",
+        amount: 6900,
+        merchant: "쿠팡",
+        accountName: "내 토스뱅크 통장",
+        isSelfTransfer: false,
+      },
+    });
+    expect(parseAnyTossNotification("1,428 JPY 결제", "토스뱅크 체크카드 | SHOP")?.kind).toBe(
+      "foreign"
+    );
+    expect(parseAnyTossNotification("광고", "")).toBeNull();
+  });
+});
+
+describe("isPersonalTransfer (foreign currency)", () => {
+  it("flags a foreign deposit into my 외화통장 and not a foreign card payment", () => {
+    expect(
+      isPersonalTransfer({ rawTitle: "2,000.00 HKD 입금", rawText: "김철수 → 내 외화통장" })
+    ).toBe(true);
+    expect(
+      isPersonalTransfer({ rawTitle: "1,428 JPY 결제", rawText: "토스뱅크 체크카드 | SHOP" })
+    ).toBe(false);
+    expect(
+      isPersonalTransfer({
+        rawTitle: "10,000 JPY 출금",
+        rawText: "토스뱅크 체크카드 해외 ATM | 계좌 잔액 48,264 JPY",
+      })
+    ).toBe(false);
   });
 });
