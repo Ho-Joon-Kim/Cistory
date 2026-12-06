@@ -1,9 +1,19 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { formatCount } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { RouteDay } from "../detail-model";
-import { legEndName, toward } from "../sketch-focus";
+import { DISTRICT_MAX_FRAME_KM, type ReferenceCity } from "../reference-cities";
+import {
+  DISTANT_LEG_KM,
+  extentKm,
+  kmBetween,
+  LONG_HOP_KM,
+  legEndName,
+  median,
+  toward,
+} from "../sketch-focus";
 
 export interface SketchLabel {
   key: string;
@@ -15,11 +25,7 @@ export interface SketchLabel {
 }
 
 /** Faint context label (a city the route passes near); no marker. */
-export interface SketchReference {
-  name: string;
-  lat: number;
-  lon: number;
-}
+export type SketchReference = ReferenceCity;
 
 export interface SketchHighlight {
   lat: number;
@@ -64,11 +70,16 @@ export function sketchHeight(points: Point[], width: number, min: number, max: n
   return Math.round(Math.min(max, Math.max(min, (width * spanY) / spanX)));
 }
 
-function pathOf(points: Point[], project: (p: Point) => { x: number; y: number }): string {
+/** SVG path through the points; a hop listed in `skip` (i → i + 1) is left as a gap. */
+function pathOf(
+  points: Point[],
+  project: (p: Point) => { x: number; y: number },
+  skip?: ReadonlySet<number>
+): string {
   return points
     .map((p, i) => {
       const { x, y } = project(p);
-      return `${i === 0 ? "M" : "L"}${x.toFixed(1)} ${y.toFixed(1)}`;
+      return `${i === 0 || skip?.has(i - 1) ? "M" : "L"}${x.toFixed(1)} ${y.toFixed(1)}`;
     })
     .join(" ");
 }
@@ -221,6 +232,100 @@ export interface EdgeCue {
 }
 
 /**
+ * Hops a focused sketch leaves undrawn: long ones (≥ LONG_HOP_KM, a flight)
+ * with both ends outside the frame that still cut across it — the way back
+ * from Narita to Incheon used to slash a straight dashed line through the
+ * middle of Tokyo. Indices i of the hop points[i] → points[i + 1].
+ */
+export function passOvers(
+  points: readonly Point[],
+  project: (p: Point) => { x: number; y: number },
+  width: number,
+  height: number
+): Set<number> {
+  const frame: Rect = { x: 0, y: 0, w: width, h: height };
+  const skip = new Set<number>();
+  for (let i = 0; i + 1 < points.length; i++) {
+    if (kmBetween(points[i], points[i + 1]) < LONG_HOP_KM) continue;
+    const a = project(points[i]);
+    const b = project(points[i + 1]);
+    if (inRect(a, frame) || inRect(b, frame)) continue;
+    if (clipParams(a, b, frame)) skip.add(i);
+  }
+  return skip;
+}
+
+/** Slide a cue along the edge it sits on, away from cues already there. */
+function slideClear(x: number, y: number, r: Rect, taken: readonly EdgeCue[]) {
+  const vertical = Math.abs(x - r.x) < 0.5 || Math.abs(x - (r.x + r.w)) < 0.5;
+  let cx = x;
+  let cy = y;
+  for (let i = 0; i < 3 && taken.some((o) => Math.hypot(o.x - cx, o.y - cy) < 26); i++) {
+    if (vertical) cy = cy + 26 <= r.y + r.h ? cy + 26 : cy - 52;
+    else cx = cx + 26 <= r.x + r.w ? cx + 26 : cx - 52;
+  }
+  return { x: cx, y: cy };
+}
+
+/**
+ * Where a leg whose flight was left undrawn really meets the frame (inset by
+ * `inset`): for the way out the first drawn hop that enters it, for the way
+ * back the last that leaves it, the arrow along that hop. Null when the drawn
+ * leg never crosses the frame (it ends inside, at an airport in the city).
+ */
+export function legCrossing(
+  pts: readonly { x: number; y: number }[],
+  skip: ReadonlySet<number>,
+  role: "out" | "back",
+  width: number,
+  height: number,
+  inset: number,
+  taken: readonly EdgeCue[] = []
+): EdgeCue | null {
+  const r: Rect = { x: inset, y: inset, w: width - inset * 2, h: height - inset * 2 };
+  const order = pts.slice(1).map((_, i) => (role === "out" ? i : pts.length - 2 - i));
+  for (const i of order) {
+    if (skip.has(i)) continue;
+    const a = pts[i];
+    const b = pts[i + 1];
+    const entering = role === "out" && !inRect(a, r) && inRect(b, r);
+    const leaving = role === "back" && inRect(a, r) && !inRect(b, r);
+    if (!entering && !leaving) continue;
+    const t = clipParams(a, b, r);
+    if (!t) continue;
+    const at = entering ? t[0] : t[1];
+    const hit = { x: a.x + (b.x - a.x) * at, y: a.y + (b.y - a.y) * at };
+    // Head along the path's general course inside the frame, not the last
+    // wiggle of one hop (a curve in the rail line pointed the arrow north).
+    const inner = alongPath(pts, hit, entering ? i + 1 : i, entering ? 1 : -1, 28);
+    const angle = entering
+      ? Math.atan2(inner.y - hit.y, inner.x - hit.x)
+      : Math.atan2(hit.y - inner.y, hit.x - inner.x);
+    const { x, y } = slideClear(hit.x, hit.y, r, taken);
+    return { x, y, angle: (angle * 180) / Math.PI };
+  }
+  return null;
+}
+
+/** The first path point at least `reach` px from `from`, walking from index `i` by `step`. */
+function alongPath(
+  pts: readonly { x: number; y: number }[],
+  from: { x: number; y: number },
+  i: number,
+  step: 1 | -1,
+  reach: number
+) {
+  let j = i;
+  while (
+    j + step >= 0 &&
+    j + step < pts.length &&
+    Math.hypot(pts[j].x - from.x, pts[j].y - from.y) < reach
+  )
+    j += step;
+  return pts[j];
+}
+
+/**
  * Where to point at a leg's far end (where the way out started, where the way
  * back ended) from a focused sketch: the spot on the frame (inset by `inset`)
  * in that end's direction from the centre, the arrow pointing in for the way
@@ -242,14 +347,7 @@ export function edgeCue(
   const t = clipParams(c, far, r);
   if (!t) return null;
   const ray = Math.atan2(far.y - c.y, far.x - c.x);
-  let x = c.x + (far.x - c.x) * t[1];
-  let y = c.y + (far.y - c.y) * t[1];
-  // Slide along the edge the cue sits on, away from cues already there.
-  const vertical = Math.abs(x - r.x) < 0.5 || Math.abs(x - (r.x + r.w)) < 0.5;
-  for (let i = 0; i < 3 && taken.some((o) => Math.hypot(o.x - x, o.y - y) < 26); i++) {
-    if (vertical) y = y + 26 <= r.y + r.h ? y + 26 : y - 52;
-    else x = x + 26 <= r.x + r.w ? x + 26 : x - 52;
-  }
+  const { x, y } = slideClear(c.x + (far.x - c.x) * t[1], c.y + (far.y - c.y) * t[1], r, taken);
   const deg = (ray * 180) / Math.PI;
   return { x, y, angle: role === "out" ? deg + 180 : deg };
 }
@@ -305,27 +403,37 @@ function placeMarkers(
   return markers;
 }
 
-/** Edge cues for the ways out and back that run off a focused sketch. */
+/**
+ * Edge cues for the ways out and back that run off a focused sketch. A leg
+ * whose flight over the frame was left undrawn (`skips`) is cued where its
+ * drawn part really crosses the frame; any other at the edge toward its far end.
+ */
 function legCues(
   days: RouteDay[],
   project: (p: Point) => { x: number; y: number },
   width: number,
   height: number,
+  skips: ReadonlyMap<string, ReadonlySet<number>>,
+  distant: (end: Point) => boolean,
   textOf: (role: "out" | "back", end: Point) => string | null,
   place: (cue: EdgeCue, w: number) => Rect | null
 ): LegCue[] {
   const cues: LegCue[] = [];
+  const cueOf = (day: RouteDay & { role: "out" | "back" }, end: Point) => {
+    const taken = cues.map((q) => q.cue);
+    // An overseas-scale leg is cued where its drawn part really crosses the
+    // frame (its flight may land on the "wrong" side, Narita east of Tokyo);
+    // a domestic one at the edge toward its far end, as before.
+    const skip = skips.get(day.day) ?? new Set<number>();
+    const crossing = distant(end)
+      ? legCrossing(day.points.map(project), skip, day.role, width, height, 14, taken)
+      : null;
+    return crossing ?? edgeCue(project(end), day.role, width, height, 14, taken);
+  };
   for (const day of days) {
     if (day.role === "middle") continue;
     const end = day.role === "out" ? day.points[0] : day.points[day.points.length - 1];
-    const cue = edgeCue(
-      project(end),
-      day.role,
-      width,
-      height,
-      14,
-      cues.map((q) => q.cue)
-    );
+    const cue = cueOf({ ...day, role: day.role }, end);
     if (!cue) continue;
     const value = textOf(day.role, end);
     const spot = place(cue, value ? textWidth(value, 11) : 0);
@@ -333,6 +441,66 @@ function legCues(
     cues.push({ day: day.day, role: day.role, cue, text });
   }
   return cues;
+}
+
+/** The non-district reference nearest the median of `points` (within 30 km), if any. */
+export function primaryReference(
+  references: readonly SketchReference[],
+  points: readonly Point[]
+): SketchReference | null {
+  if (points.length === 0) return null;
+  // The median, not the mean: a day trip out of town pulls a mean into the
+  // country between (Kawasaki on a Tokyo + Yokohama trip).
+  const middle = { lat: median(points.map((p) => p.lat)), lon: median(points.map((p) => p.lon)) };
+  const best = references
+    .filter((r) => !r.district)
+    .map((r) => ({ r, d: kmBetween(r, middle) }))
+    .sort((a, b) => a.d - b.d)[0];
+  return best && best.d <= 30 ? best.r : null;
+}
+
+interface RefSpot {
+  rect: Rect;
+  tx: number;
+  ty: number;
+  anchor: "start" | "end" | "middle";
+  /** Where a hairline from the dot meets a name set `d` px further out. */
+  leader: { x: number; y: number } | null;
+}
+
+/** Spots for a reference city's name around its dot: right, left, above, below, `d` px out. */
+function refSpots(x: number, y: number, w: number, d: number): RefSpot[] {
+  const tie = (lx: number, ly: number) => (d > 0 ? { x: lx, y: ly } : null);
+  return [
+    {
+      rect: { x: x - 3 + d, y: y - 7, w, h: 14 },
+      tx: x + 5 + d,
+      ty: y + 4,
+      anchor: "start",
+      leader: tie(x + 3 + d, y),
+    },
+    {
+      rect: { x: x + 3 - w - d, y: y - 7, w, h: 14 },
+      tx: x - 5 - d,
+      ty: y + 4,
+      anchor: "end",
+      leader: tie(x - 3 - d, y),
+    },
+    {
+      rect: { x: x - w / 2, y: y - 19 - d, w, h: 14 },
+      tx: x,
+      ty: y - 8 - d,
+      anchor: "middle",
+      leader: tie(x, y - 5 - d),
+    },
+    {
+      rect: { x: x - w / 2, y: y + 5 + d, w, h: 14 },
+      tx: x,
+      ty: y + 16 + d,
+      anchor: "middle",
+      leader: tie(x, y + 5 + d),
+    },
+  ];
 }
 
 const STROKE: Record<RouteDay["role"], { color: string; width: number; dash?: string }> = {
@@ -356,6 +524,7 @@ export function TripRouteSketch({
   references = [],
   highlight,
   focus = null,
+  activeDay = null,
   minHeight = 360,
   maxHeight = 680,
   ariaLabel,
@@ -366,6 +535,8 @@ export function TripRouteSketch({
   highlight?: SketchHighlight | null;
   /** Points to fit instead of the whole route (the destination of a long-haul trip). */
   focus?: readonly Point[] | null;
+  /** A day to bring forward (the itinerary day in view); the others fade back. */
+  activeDay?: string | null;
   minHeight?: number;
   maxHeight?: number;
   ariaLabel: string;
@@ -383,12 +554,22 @@ export function TripRouteSketch({
   const fit = focused ? [...(focus ?? [])] : all;
   const height = sketchHeight(fit, width, minHeight, maxHeight);
   const project = fitProjection(fit, width, height, 40);
+  // A flight that passes over a focused frame is left undrawn (see passOvers).
+  const skips = new Map(
+    focused ? days.map((d) => [d.day, passOvers(d.points, project, width, height)]) : []
+  );
   // Route polylines in screen space: labels are placed off them, not just off
   // each other, so no route line strikes through a name.
   const segments: Segment[] = days.flatMap((day) => {
     const pts = day.points.map(project);
-    return pts.slice(1).map((b, i) => [pts[i], b] as Segment);
+    const skip = skips.get(day.day);
+    return pts.slice(1).flatMap((b, i) => (skip?.has(i) ? [] : [[pts[i], b] as Segment]));
   });
+  const fitCenter = {
+    lat: (Math.min(...fit.map((p) => p.lat)) + Math.max(...fit.map((p) => p.lat))) / 2,
+    lon: (Math.min(...fit.map((p) => p.lon)) + Math.max(...fit.map((p) => p.lon))) / 2,
+  };
+  const showDistricts = extentKm(fit) < DISTRICT_MAX_FRAME_KM;
   const placed: Rect[] = [];
   const hitsLabel = (r: Rect, own?: Rect) => placed.some((p) => p !== own && overlaps(p, r, 3));
   const routeHits = (r: Rect) => segments.reduce((n, sg) => n + (crosses(sg, r) ? 1 : 0), 0);
@@ -398,6 +579,66 @@ export function TripRouteSketch({
   const discs = markers.map((m) => discRect(m.x, m.y));
   placed.push(...discs);
 
+  // The hero walk's callout, placed before the edge cues so their names keep
+  // clear of it; a focused frame that cut the walk off drops it.
+  const hlAt = highlight ? project(highlight) : null;
+  const hl =
+    hlAt &&
+    (!focused || (hlAt.x >= 8 && hlAt.x <= width - 8 && hlAt.y >= 8 && hlAt.y <= height - 8))
+      ? hlAt
+      : null;
+  const callout = hl && highlight ? placeCallout(hl, highlight, width, height) : null;
+  if (hl) placed.push(discRect(hl.x, hl.y));
+  if (callout && hl) {
+    placed.push(callout.box);
+    // The leader is a line like any route: no name sits across it.
+    segments.push([hl, { x: callout.lineX, y: callout.lineY }]);
+  }
+
+  // Reference cities are faint context: only where they clear every label and route.
+  const placeRefs = (pool: readonly SketchReference[], reach: readonly number[] = [0]) =>
+    pool
+      .filter((r) => showDistricts || !r.district)
+      .map((r) => ({ r, ...project(r) }))
+      .filter((r) => r.x > 16 && r.x < width - 16 && r.y > 14 && r.y < height - 10)
+      .filter((r) => !labels.some((l) => l.text.startsWith(r.r.name)))
+      .flatMap((r) => {
+        // A small dot at the city with its name to the right, as in the mock,
+        // else to the left, above or below. The overseas hub city, which the
+        // route tangles around (Tokyo on a Tokyo trip), may step its name
+        // further out (`reach`), tied back to the dot by a hairline: a sketch
+        // of Tokyo without "도쿄" loses the one name that places it.
+        const w = textWidth(r.r.name, 11) + 6;
+        const spot = reach
+          .flatMap((d) => refSpots(r.x, r.y, w, d))
+          .find(
+            ({ rect }) =>
+              rect.x >= 4 &&
+              rect.x + w <= width - 4 &&
+              rect.y >= 2 &&
+              rect.y + rect.h <= height - 2 &&
+              !hitsLabel(rect) &&
+              routeHits(rect) === 0
+          );
+        if (!spot) return [];
+        placed.push(spot.rect);
+        return [{ ...r, spot }];
+      });
+
+  const distant = (end: Point) => kmBetween(end, fitCenter) >= DISTANT_LEG_KM;
+  // Abroad the reference cities are the only geography the sketch has: the
+  // city the trip centres on (nearest the median of the framed points, which
+  // crowd where the time was spent) claims its spot before the edge cues do.
+  const overseas =
+    focused &&
+    days.some(
+      (d) =>
+        d.role !== "middle" &&
+        distant(d.role === "out" ? d.points[0] : d.points[d.points.length - 1])
+    );
+  const hub = overseas ? primaryReference(references, fit) : null;
+  const hubRefs = hub ? placeRefs([hub], [0, 14, 28]) : [];
+
   // Clipped ways out and back: an arrow where they cross the frame and the
   // place they come from or go to, set inward from it, clear of the other cue.
   const cues = focused
@@ -406,9 +647,17 @@ export function TripRouteSketch({
         project,
         width,
         height,
+        skips,
+        distant,
         (role, end) => {
           const name = legEndName(end, labels, references);
-          return name ? (role === "out" ? `${name}에서` : toward(name)) : null;
+          if (!name) return null;
+          const text = role === "out" ? `${name}에서` : toward(name);
+          // An overseas leg also says how far away its far end is.
+          const km = kmBetween(end, fitCenter);
+          return km >= DISTANT_LEG_KM
+            ? `${text} · ${formatCount(Math.round(km / 10) * 10)}km`
+            : text;
         },
         (cue, w) => {
           placed.push(discRect(cue.x, cue.y));
@@ -420,14 +669,6 @@ export function TripRouteSketch({
         }
       )
     : [];
-  const hl = highlight ? project(highlight) : null;
-  const callout = hl && highlight ? placeCallout(hl, highlight, width, height) : null;
-  if (hl) placed.push(discRect(hl.x, hl.y));
-  if (callout && hl) {
-    placed.push(callout.box);
-    // The leader is a line like any route: no name sits across it.
-    segments.push([hl, { x: callout.lineX, y: callout.lineY }]);
-  }
 
   // Saved places first: they always get a name (the free spot crossing the
   // fewest route lines, else the first spot since text draws on top). Stations
@@ -461,19 +702,7 @@ export function TripRouteSketch({
   });
   const drawn = new Set(markerText.map((m) => m.label.key));
 
-  // Reference cities are faint context: only where they clear every label and route.
-  const refs = references
-    .map((r) => ({ r, ...project(r) }))
-    .filter((r) => r.x > 16 && r.x < width - 16 && r.y > 14 && r.y < height - 10)
-    .filter((r) => !labels.some((l) => l.text.startsWith(r.r.name)))
-    .flatMap((r) => {
-      // A small dot at the city with its name to the right, as in the mock.
-      const w = textWidth(r.r.name, 11) + 6;
-      const rect = { x: r.x - 3, y: r.y - 7, w, h: 14 };
-      if (rect.x < 4 || rect.x + w > width - 4 || hitsLabel(rect) || routeHits(rect) > 0) return [];
-      placed.push(rect);
-      return [r];
-    });
+  const refs = [...hubRefs, ...placeRefs(references.filter((r) => r !== hub))];
 
   return (
     <div ref={ref} className="w-full min-w-0">
@@ -494,23 +723,33 @@ export function TripRouteSketch({
         ))}
         {days.map((day) => {
           const s = STROKE[day.role];
+          const dim = activeDay !== null && day.day !== activeDay;
           return (
             <path
               key={day.day}
-              d={pathOf(day.points, project)}
+              data-day={day.day}
+              d={pathOf(day.points, project, skips.get(day.day))}
               fill="none"
               stroke={s.color}
               strokeWidth={s.width}
               strokeDasharray={s.dash}
               strokeLinejoin="round"
               strokeLinecap="round"
+              opacity={dim ? 0.22 : 1}
+              className="transition-opacity duration-300 ease-out motion-reduce:transition-none"
             />
           );
         })}
         {cues.map(({ day, role, cue, text }) => {
           const s = STROKE[role];
+          const dim = activeDay !== null && day !== activeDay;
           return (
-            <g key={`cue-${day}`} data-cue={role}>
+            <g
+              key={`cue-${day}`}
+              data-cue={role}
+              opacity={dim ? 0.35 : 1}
+              className="transition-opacity duration-300 ease-out motion-reduce:transition-none"
+            >
               <path
                 d="M5 0 L-4 -4.5 L-4 4.5 Z"
                 transform={`translate(${cue.x.toFixed(1)} ${cue.y.toFixed(1)}) rotate(${cue.angle.toFixed(1)})`}
@@ -533,12 +772,24 @@ export function TripRouteSketch({
             </g>
           );
         })}
-        {refs.map(({ r, x, y }) => (
-          <g key={`ref-${r.name}`}>
+        {refs.map(({ r, x, y, spot }) => (
+          <g key={`ref-${r.name}`} data-ref={r.name}>
+            {spot.leader ? (
+              <line
+                x1={x}
+                y1={y}
+                x2={spot.leader.x}
+                y2={spot.leader.y}
+                stroke="var(--ink3)"
+                strokeWidth={0.75}
+                opacity={0.6}
+              />
+            ) : null}
             <circle cx={x} cy={y} r={1.8} className="fill-ink-3" />
             <text
-              x={x + 5}
-              y={y + 4}
+              x={spot.tx}
+              y={spot.ty}
+              textAnchor={spot.anchor}
               className="fill-ink-3 text-[11px] tracking-[0.04em]"
               style={{ paintOrder: "stroke", stroke: "var(--sunken)", strokeWidth: 3 }}
             >
