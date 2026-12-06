@@ -61,7 +61,7 @@ export function extentKm(points: GeoPoint[]): number {
   return Math.hypot((b.maxLon - b.minLon) * k, b.maxLat - b.minLat) * KM_PER_DEG;
 }
 
-function kmBetween(a: GeoPoint, b: GeoPoint): number {
+export function kmBetween(a: GeoPoint, b: GeoPoint): number {
   const k = Math.cos((((a.lat + b.lat) / 2) * Math.PI) / 180);
   return Math.hypot((a.lon - b.lon) * k, a.lat - b.lat) * KM_PER_DEG;
 }
@@ -205,4 +205,69 @@ export function toward(name: string): string {
   if (last < 0xac00 || last > 0xd7a3) return `${name}(으)로`;
   const final = (last - 0xac00) % 28;
   return `${name}${final === 0 || final === 8 ? "로" : "으로"}`;
+}
+
+// ── flights over a focused frame ─────────────────────────────────────────────
+
+/**
+ * A hop between two consecutive route points at least this long (km) is not
+ * ground travel the GPS tracked: it is a flight (or a long tunnel/ferry gap).
+ * Ground tracks are simplified to 50 m steps and map-matched, so even KTX in
+ * tunnels stays far below it.
+ */
+export const LONG_HOP_KM = 50;
+
+/**
+ * A clipped leg whose far end is at least this far away (km) gets its distance
+ * next to its name ("인천에서 · 1,160km"). Set above Korea's longest domestic
+ * hop (Seoul–Jeju is ~450 km), so domestic trips read exactly as before.
+ */
+export const DISTANT_LEG_KM = 500;
+
+// ── the hero walk ─────────────────────────────────────────────────────────────
+
+/** A walk point is an outlier beyond this many times the stops' median distance from their centre… */
+const WALK_OUTLIER_FACTOR = 3;
+/** …but a stop within this radius (m) of the centre is always kept. */
+const WALK_OUTLIER_FLOOR_M = 250;
+
+export function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * The hero walk without its GPS outliers: one stop a kilometre off (a visit
+ * centred on a jumpy fix, the far end of a terminal) used to set the walk
+ * sketch's scale and push the real walk into a corner. The centre is the
+ * coordinate-wise median of the stops and the radius three times their median
+ * distance from it (at least 250 m); stops and route points beyond it drop out.
+ * Fewer than four stops can't tell an outlier from the walk, so they are kept.
+ */
+export function walkFrame<S extends GeoPoint, P extends GeoPoint>(
+  stops: readonly S[],
+  points: readonly P[]
+): { stops: S[]; points: P[]; center: GeoPoint | null } {
+  if (stops.length === 0) return { stops: [], points: [...points], center: null };
+  const center = { lat: median(stops.map((s) => s.lat)), lon: median(stops.map((s) => s.lon)) };
+  if (stops.length < 4) {
+    const mean = {
+      lat: stops.reduce((sum, s) => sum + s.lat, 0) / stops.length,
+      lon: stops.reduce((sum, s) => sum + s.lon, 0) / stops.length,
+    };
+    return { stops: [...stops], points: [...points], center: mean };
+  }
+  const meters = (p: GeoPoint) => kmBetween(p, center) * 1000;
+  const limit = Math.max(WALK_OUTLIER_FLOOR_M, median(stops.map(meters)) * WALK_OUTLIER_FACTOR);
+  const kept = stops.filter((s) => meters(s) <= limit);
+  return {
+    stops: kept,
+    // Route points between stops may stray a little wider than the stops themselves.
+    points: points.filter((p) => meters(p) <= limit * 1.25),
+    center: {
+      lat: kept.reduce((sum, s) => sum + s.lat, 0) / kept.length,
+      lon: kept.reduce((sum, s) => sum + s.lon, 0) / kept.length,
+    },
+  };
 }
