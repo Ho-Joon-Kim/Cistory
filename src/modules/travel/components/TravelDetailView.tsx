@@ -30,12 +30,15 @@ import { cn } from "@/lib/utils";
 import { categoryLabel } from "../categories";
 import {
   buildItinerary,
+  condenseShortStops,
   type DenseRun,
   dayHead,
   type HealthRow,
   type HeroDay,
   healthTable,
   type ItineraryDay,
+  type ItineraryItem,
+  type ItineraryRow,
   mapLabels,
   modeLabel,
   pickHeroDay,
@@ -52,7 +55,7 @@ import type { TravelRoute, TravelTripDetail } from "../hooks";
 import { dayCount, destinationOf, isSpendingRecorded, stayLabel } from "../list-model";
 import { REFERENCE_CITIES } from "../reference-cities";
 import { isRoutinePlace } from "../routine-places";
-import { sketchFocus } from "../sketch-focus";
+import { sketchFocus, walkFrame } from "../sketch-focus";
 import { Chevron, DotList, enter, Fig, InsightLine, Pill } from "./parts";
 import { TripMenu } from "./TripMenu";
 import { TripRouteSketch, WalkSketch } from "./TripRouteSketch";
@@ -260,11 +263,16 @@ function HeroDayPanel({ hero, route }: { hero: HeroDay; route: TravelRoute }) {
   const { isActive } = useEvidence();
   const max = Math.max(...hero.series.map((s) => s.steps ?? 0), 1);
   const run = hero.run;
-  const walkPoints = run
-    ? route.points
-        .filter((p) => p.timestamp >= run.startAt && p.timestamp <= run.endAt)
-        .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
-    : [];
+  // The walk sketch fits its points, so a stray fix a kilometre off would
+  // shrink the walk into a corner: drop outliers (see walkFrame).
+  const walk = walkFrame(
+    run?.stops ?? [],
+    run
+      ? route.points
+          .filter((p) => p.timestamp >= run.startAt && p.timestamp <= run.endAt)
+          .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+      : []
+  );
   return (
     <div
       className={cn(
@@ -333,9 +341,9 @@ function HeroDayPanel({ hero, route }: { hero: HeroDay; route: TravelRoute }) {
         </div>
         <InsightLine insight={hero.insight} className="mt-1.5" />
       </div>
-      {run && walkPoints.length + run.stops.length >= 2 ? (
+      {run && walk.points.length + walk.stops.length >= 2 ? (
         <figure className="m-0 hidden flex-col gap-2 sm:flex">
-          <WalkSketch points={walkPoints} stops={run.stops} ariaLabel={`${run.label} 경로`} />
+          <WalkSketch points={walk.points} stops={walk.stops} ariaLabel={`${run.label} 경로`} />
           <figcaption className="text-label">
             {run.label} 경로 · 정류 <span className="num">{run.stops.length}</span>건
           </figcaption>
@@ -520,10 +528,175 @@ function Rail({ dot = 7, color }: { dot?: number; color: string }) {
       <span aria-hidden="true" className="absolute inset-y-0 w-px bg-line" />
       <span
         aria-hidden="true"
-        className="relative mt-4 rounded-full"
-        style={{ width: dot, height: dot, background: color, boxShadow: "0 0 0 3px var(--bg)" }}
+        className="relative rounded-full"
+        style={{
+          width: dot,
+          height: dot,
+          // A smaller dot centres on the line the default 7px dot sits on.
+          marginTop: dot < 7 ? 19.5 - dot / 2 : 16,
+          background: color,
+          boxShadow: "0 0 0 3px var(--bg)",
+        }}
       />
     </span>
+  );
+}
+
+function StopBody({ item }: { item: Exclude<ItineraryItem, { kind: "run" }> }) {
+  return (
+    <div className="flex flex-col gap-0.5 py-[9px] pl-1.5">
+      <span className="flex flex-wrap items-baseline gap-x-2.5">
+        <span
+          className={cn(
+            "text-sm leading-[22px]",
+            item.kind === "anchor" ? "text-ink-2" : "font-medium text-ink"
+          )}
+        >
+          {item.kind === "anchor" ? item.label : item.name}
+        </span>
+        {item.kind === "stop" && item.minutes > 0 ? (
+          <span className="num text-xs text-ink-3">{formatDurationMinutes(item.minutes)}</span>
+        ) : null}
+      </span>
+      {item.note ? <span className="text-xs leading-4 text-ink-3">{item.note}</span> : null}
+    </div>
+  );
+}
+
+/** "짧게 들른 곳 N곳": a run of short stops folded into one row that opens inline. */
+function BriefRow({ row }: { row: Extract<ItineraryRow, { kind: "brief" }> }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  const last = row.stops[row.stops.length - 1];
+  const names = row.stops.map((s) => s.name);
+  return (
+    <div className="min-w-0 py-[5px] pl-1.5">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={id}
+        onClick={() => setOpen((v) => !v)}
+        className="group -mx-2 grid w-[calc(100%+16px)] cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-3 rounded-lg border-0 bg-transparent px-2 py-1 text-left transition-colors duration-150 hover:bg-[color-mix(in_oklab,var(--track)_60%,transparent)] focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-brand motion-reduce:transition-none"
+      >
+        <span className="flex min-w-0 flex-col gap-0.5">
+          <span className="flex flex-wrap items-baseline gap-x-2.5">
+            <span className="text-sm leading-[22px] text-ink-2">
+              짧게 들른 곳 <span className="num">{row.stops.length}</span>곳
+            </span>
+            <span className="num text-xs text-ink-3">
+              {hm(row.at)}–{hm(last.endAt ?? last.at)}
+            </span>
+          </span>
+          <span
+            className={cn(
+              "truncate text-xs leading-4 text-ink-3 transition-opacity duration-150 motion-reduce:transition-none",
+              open && "opacity-0"
+            )}
+          >
+            {names.join(" · ")}
+          </span>
+        </span>
+        <Chevron size={14} className="text-ink-3 group-hover:text-ink-2" />
+      </button>
+      <Disclosure open={open} id={id}>
+        <ol className="m-0 mt-0.5 list-none border-l border-line p-0 pl-3">
+          {row.stops.map((stop) => (
+            <li
+              key={stop.key}
+              className="grid grid-cols-[42px_minmax(0,1fr)] items-baseline gap-x-2 py-1 text-[13px] leading-5"
+            >
+              <span className="text-xs text-ink-3 tabular-nums">{hm(stop.at)}</span>
+              <span className="min-w-0 break-words text-ink-2">
+                {stop.name}
+                <span className="num ml-2 text-xs text-ink-3">
+                  {formatDurationMinutes(stop.minutes)}
+                </span>
+              </span>
+            </li>
+          ))}
+        </ol>
+      </Disclosure>
+    </div>
+  );
+}
+
+function ItineraryRowItem({ item, hero }: { item: ItineraryRow; hero: HeroDay | null }) {
+  return (
+    <li data-row={item.kind} className="grid grid-cols-[52px_20px_minmax(0,1fr)] items-start">
+      <span
+        className={cn(
+          "pt-[9px] text-[13px] leading-[22px] tabular-nums",
+          item.kind === "anchor" || item.kind === "brief" ? "text-ink-3" : "text-ink-2"
+        )}
+      >
+        {hm(item.at)}
+      </span>
+      {item.kind === "run" ? (
+        <>
+          <Rail dot={9} color="var(--health)" />
+          <RunCard run={item.run} hero={hero} />
+        </>
+      ) : item.kind === "brief" ? (
+        <>
+          <Rail dot={5} color="color-mix(in oklab, var(--place) 55%, var(--line))" />
+          <BriefRow row={item} />
+        </>
+      ) : (
+        <>
+          <Rail color={item.kind === "anchor" ? "var(--ink3)" : "var(--place)"} />
+          <StopBody item={item} />
+        </>
+      )}
+    </li>
+  );
+}
+
+/**
+ * Reports the itinerary day crossing a line ~40% down the viewport, so the
+ * sticky route sketch can bring that day forward. Desktop only (the sketch is
+ * not beside the list on a phone).
+ */
+function useDayInView(onDay: ((day: string | null) => void) | undefined) {
+  const nodes = useRef(new Map<string, HTMLElement>());
+  useEffect(() => {
+    if (!onDay || typeof IntersectionObserver === "undefined") return;
+    const wide = window.matchMedia("(min-width: 1024px)");
+    let observer: IntersectionObserver | null = null;
+    const visible = new Set<string>();
+    const start = () => {
+      observer?.disconnect();
+      visible.clear();
+      if (!wide.matches) {
+        onDay(null);
+        return;
+      }
+      const track = (entry: IntersectionObserverEntry) => {
+        const day = (entry.target as HTMLElement).dataset.day;
+        if (day && entry.isIntersecting) visible.add(day);
+        else if (day) visible.delete(day);
+      };
+      observer = new IntersectionObserver(
+        (entries) => {
+          entries.forEach(track);
+          onDay([...nodes.current.keys()].find((d) => visible.has(d)) ?? null);
+        },
+        { rootMargin: "-40% 0px -59% 0px" }
+      );
+      for (const node of nodes.current.values()) observer.observe(node);
+    };
+    start();
+    wide.addEventListener("change", start);
+    return () => {
+      wide.removeEventListener("change", start);
+      observer?.disconnect();
+    };
+  }, [onDay]);
+  return useCallback(
+    (day: string) => (el: HTMLElement | null) => {
+      if (el) nodes.current.set(day, el);
+      else nodes.current.delete(day);
+    },
+    []
   );
 }
 
@@ -531,11 +704,14 @@ function ItineraryList({
   days,
   skipped,
   hero,
+  onDayInView,
 }: {
   days: ItineraryDay[];
   skipped: number;
   hero: HeroDay | null;
+  onDayInView?: (day: string | null) => void;
 }) {
+  const dayRef = useDayInView(onDayInView);
   return (
     <section
       aria-labelledby="trip-plan-h"
@@ -551,53 +727,14 @@ function ItineraryList({
         <p className="m-0 pt-4 text-[13px] text-ink-3">이 기간에 머문 기록이 없어요.</p>
       ) : null}
       {days.map((day) => (
-        <div key={day.day} className="flex flex-col pt-5">
+        <div key={day.day} ref={dayRef(day.day)} data-day={day.day} className="flex flex-col pt-5">
           <div className="flex items-baseline gap-2.5 border-b border-line pb-2">
             <span className="text-[15px] leading-[22px] font-semibold">{day.head}</span>
             {day.sub ? <span className="text-[13px] text-ink-3">{day.sub}</span> : null}
           </div>
           <ol className="m-0 list-none p-0">
-            {day.items.map((item) => (
-              <li key={item.key} className="grid grid-cols-[52px_20px_minmax(0,1fr)] items-start">
-                <span
-                  className={cn(
-                    "pt-[9px] text-[13px] leading-[22px] tabular-nums",
-                    item.kind === "anchor" ? "text-ink-3" : "text-ink-2"
-                  )}
-                >
-                  {hm(item.at)}
-                </span>
-                {item.kind === "run" ? (
-                  <>
-                    <Rail dot={9} color="var(--health)" />
-                    <RunCard run={item.run} hero={hero} />
-                  </>
-                ) : (
-                  <>
-                    <Rail color={item.kind === "anchor" ? "var(--ink3)" : "var(--place)"} />
-                    <div className="flex flex-col gap-0.5 py-[9px] pl-1.5">
-                      <span className="flex flex-wrap items-baseline gap-x-2.5">
-                        <span
-                          className={cn(
-                            "text-sm leading-[22px]",
-                            item.kind === "anchor" ? "text-ink-2" : "font-medium text-ink"
-                          )}
-                        >
-                          {item.kind === "anchor" ? item.label : item.name}
-                        </span>
-                        {item.kind === "stop" && item.minutes > 0 ? (
-                          <span className="num text-xs text-ink-3">
-                            {formatDurationMinutes(item.minutes)}
-                          </span>
-                        ) : null}
-                      </span>
-                      {item.note ? (
-                        <span className="text-xs leading-4 text-ink-3">{item.note}</span>
-                      ) : null}
-                    </div>
-                  </>
-                )}
-              </li>
+            {condenseShortStops(day.items).map((item) => (
+              <ItineraryRowItem key={item.key} item={item} hero={hero} />
             ))}
           </ol>
         </div>
@@ -1136,12 +1273,13 @@ export function TravelDetailView({
   const routeDays = routeByDay(route.points, detail.trip.startDate, detail.trip.endDate);
   const labels = mapLabels(detail);
   const focus = sketchFocus(routeDays, detail.visits, labels);
+  const [dayInView, setDayInView] = useState<string | null>(null);
   const run = hero?.run;
+  const walkCenter = run ? walkFrame(run.stops, []).center : null;
   const highlight =
-    run && hero
+    run && hero && walkCenter
       ? {
-          lat: run.stops.reduce((s, p) => s + p.lat, 0) / run.stops.length,
-          lon: run.stops.reduce((s, p) => s + p.lon, 0) / run.stops.length,
+          ...walkCenter,
           title: run.label,
           sub: `${formatDurationMinutes(run.minutes)} · ${formatCount(hero.steps)}걸음`,
         }
@@ -1169,7 +1307,12 @@ export function TravelDetailView({
         )}
         style={enter(2).style}
       >
-        <div className="flex min-w-0 flex-col gap-3 lg:col-span-5 lg:gap-14">
+        {/* On desktop the sketch and spending stay in view beside the (long)
+            itinerary; a column taller than the viewport scrolls on its own. */}
+        <div
+          data-testid="trip-aside"
+          className="flex min-w-0 flex-col gap-3 lg:sticky lg:top-6 lg:col-span-5 lg:max-h-[calc(100dvh-48px)] lg:gap-14 lg:overflow-y-auto lg:overscroll-contain lg:[scrollbar-width:thin]"
+        >
           <figure className="m-0 flex flex-col gap-2.5">
             <TripRouteSketch
               days={routeDays}
@@ -1177,6 +1320,7 @@ export function TravelDetailView({
               references={REFERENCE_CITIES}
               highlight={highlight}
               focus={focus}
+              activeDay={dayInView}
               ariaLabel={`여행 경로 지도: ${detail.trip.name}`}
             />
             <figcaption className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-ink-2">
@@ -1223,7 +1367,12 @@ export function TravelDetailView({
           </div>
         </div>
         <div className="flex min-w-0 flex-col gap-3 lg:col-span-7 lg:gap-14 lg:pl-6">
-          <ItineraryList days={itinerary.days} skipped={itinerary.skippedRoutine} hero={hero} />
+          <ItineraryList
+            days={itinerary.days}
+            skipped={itinerary.skippedRoutine}
+            hero={hero}
+            onDayInView={setDayInView}
+          />
           <div className="lg:hidden">
             <SpendingSection detail={detail} />
           </div>

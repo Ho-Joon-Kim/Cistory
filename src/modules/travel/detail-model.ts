@@ -518,6 +518,72 @@ export function mergeTransfers(items: ItineraryItem[]): ItineraryItem[] {
   return out;
 }
 
+// ── short stops ──────────────────────────────────────────────────────────────
+
+/**
+ * A stop shorter than this (minutes) is a "passed by" row. Across every trip
+ * visit in the dev DB, 48% last under 10 minutes (3–5 min: 205, 5–10: 150),
+ * and the count halves right after it (10–15: 62, 15–20: 35) — the visit
+ * detector's 3-minute floor fills a day with shop doorways and platforms.
+ */
+export const SHORT_STOP_MINUTES = 10;
+
+const AIRPORT = /공항|airport|空港|terminal|터미널/iu;
+
+type StopItem = Extract<ItineraryItem, { kind: "stop" }>;
+
+export type ItineraryRow =
+  | ItineraryItem
+  | {
+      kind: "brief";
+      key: string;
+      at: string;
+      /** The short stops folded into this row, in order (at least two). */
+      stops: StopItem[];
+    };
+
+function isBrief(item: ItineraryItem): item is StopItem {
+  return (
+    item.kind === "stop" &&
+    item.minutes < SHORT_STOP_MINUTES &&
+    !item.note &&
+    !AIRPORT.test(item.name)
+  );
+}
+
+/**
+ * One itinerary day with its runs of short stops folded into a single
+ * "짧게 들른 곳 N곳" row. Kept as their own rows: lodging/home anchors, walks,
+ * airports, stops with spending (a note), the day's first and last rows, and a
+ * short stop on its own (folding one row saves nothing).
+ */
+export function condenseShortStops(items: readonly ItineraryItem[]): ItineraryRow[] {
+  const rows: ItineraryRow[] = [];
+  let pending: StopItem[] = [];
+  const flush = () => {
+    if (pending.length >= 2) {
+      rows.push({
+        kind: "brief",
+        key: `brief-${pending[0].key}`,
+        at: pending[0].at,
+        stops: pending,
+      });
+    } else rows.push(...pending);
+    pending = [];
+  };
+  items.forEach((item, i) => {
+    const edge = i === 0 || i === items.length - 1;
+    if (!edge && isBrief(item)) {
+      pending.push(item);
+      return;
+    }
+    flush();
+    rows.push(item);
+  });
+  flush();
+  return rows;
+}
+
 // ── route sketch labels ──────────────────────────────────────────────────────
 
 export interface MapLabel {
