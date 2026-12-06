@@ -215,3 +215,80 @@ describe("walkFrame", () => {
     expect(walkFrame(stops.slice(2), []).stops).toHaveLength(3);
   });
 });
+
+/** In-frame length (px) of each drawn (not skipped) hop of at least 50 km. */
+function drawnLongHops(
+  points: GeoPoint[],
+  project: (p: GeoPoint) => { x: number; y: number },
+  skip: ReadonlySet<number>,
+  width: number,
+  height: number
+): number[] {
+  const lengths: number[] = [];
+  for (let i = 0; i + 1 < points.length; i++) {
+    if (skip.has(i)) continue;
+    const a = project(points[i]);
+    const b = project(points[i + 1]);
+    const km = Math.hypot(
+      (points[i].lon - points[i + 1].lon) * Math.cos((points[i].lat * Math.PI) / 180),
+      points[i].lat - points[i + 1].lat
+    );
+    if (km * 111.32 < 50) continue;
+    // Sample the hop and measure how much of it lies inside the frame.
+    let inside = 0;
+    const steps = 200;
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    for (let s = 0; s < steps; s++) {
+      const x = a.x + ((b.x - a.x) * (s + 0.5)) / steps;
+      const y = a.y + ((b.y - a.y) * (s + 0.5)) / steps;
+      if (x >= 0 && x <= width && y >= 0 && y <= height) inside += len / steps;
+    }
+    if (inside > 0) lengths.push(inside);
+  }
+  return lengths;
+}
+
+describe("flights over a focused frame at every width", () => {
+  // The real trip's way back: Shinjuku → Narita by rail, then a flight with a
+  // mid-air fix over Nagano and on to Korea. The frame spans Hakushu to Narita,
+  // so on a 358 px phone sketch Narita lands just inside it — "both ends off
+  // the frame" alone let the flight slash across the whole sketch there.
+  const focus: GeoPoint[] = [
+    { lat: 35.79, lon: 138.27 },
+    { lat: 35.45, lon: 139.64 },
+    { lat: 35.69, lon: 139.7 },
+    { lat: 35.78, lon: 140.39 },
+  ];
+  const back: GeoPoint[] = [
+    { lat: 35.6896, lon: 139.7006 },
+    { lat: 35.72, lon: 139.95 },
+    { lat: 35.75, lon: 140.2 },
+    { lat: 35.7646, lon: 140.3828 },
+    { lat: 36.0112, lon: 138.0369 },
+    { lat: 37.6339, lon: 126.616 },
+    { lat: 37.464, lon: 126.4337 },
+  ];
+
+  for (const width of [358, 390, 506, 640]) {
+    it(`draws no flight across the frame at ${width}px`, () => {
+      const height = sketchHeight(focus, width, 360, 680);
+      const project = fitProjection(focus, width, height, 40);
+      const skip = passOvers(back, project, width, height);
+      // Narita → the fix over Nagano is cut…
+      expect(skip.has(3)).toBe(true);
+      // …and no flight hop is drawn anywhere inside the frame, not even a
+      // stub from the mid-air fix onward.
+      expect(drawnLongHops(back, project, skip, width, height)).toEqual([]);
+    });
+  }
+
+  it("cues a flight that took off inside the frame where it would have left", () => {
+    const width = 358;
+    const height = sketchHeight(focus, width, 360, 680);
+    const project = fitProjection(focus, width, height, 40);
+    const pts = back.map(project);
+    const skip = passOvers(back, project, width, height);
+    const cue = legCrossing(pts, skip, "back", width, height, 14);
+    expect(cue).not.toBeNull();
+  });
+});

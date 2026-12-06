@@ -231,11 +231,19 @@ export interface EdgeCue {
   angle: number;
 }
 
+/** A flight with one end in the frame is cut once it runs this share of the frame's short side inside it. */
+const PASS_OVER_INSIDE_SHARE = 0.35;
+
 /**
  * Hops a focused sketch leaves undrawn: long ones (≥ LONG_HOP_KM, a flight)
- * with both ends outside the frame that still cut across it — the way back
- * from Narita to Incheon used to slash a straight dashed line through the
- * middle of Tokyo. Indices i of the hop points[i] → points[i + 1].
+ * that cut across the frame — with both ends outside it, or from an airport
+ * inside it across a good part of it (≥ 35% of the short side). The way back
+ * from Narita used to slash a straight dashed line through Tokyo; on a narrow
+ * phone frame Narita itself lands inside, so "both ends outside" alone missed
+ * it. A hop to or from a mid-air fix (a flight on both its sides) is cut too,
+ * so no stub of it is left at the edge. A flight that just leaves past the
+ * nearby edge (Jeju airport on the island's north coast, toward Seoul) is
+ * still drawn. Indices i of the hop points[i] → points[i + 1].
  */
 export function passOvers(
   points: readonly Point[],
@@ -245,12 +253,20 @@ export function passOvers(
 ): Set<number> {
   const frame: Rect = { x: 0, y: 0, w: width, h: height };
   const skip = new Set<number>();
+  const long = points.slice(1).map((p, i) => kmBetween(points[i], p) >= LONG_HOP_KM);
+  // A fix with a flight on both sides was taken in the air: a hop to or from
+  // it is never part of a drawn ground path, however little of it shows.
+  const midAir = (j: number) => j > 0 && j < points.length - 1 && long[j - 1] && long[j];
   for (let i = 0; i + 1 < points.length; i++) {
-    if (kmBetween(points[i], points[i + 1]) < LONG_HOP_KM) continue;
+    if (!long[i]) continue;
     const a = project(points[i]);
     const b = project(points[i + 1]);
-    if (inRect(a, frame) || inRect(b, frame)) continue;
-    if (clipParams(a, b, frame)) skip.add(i);
+    const t = clipParams(a, b, frame);
+    if (!t) continue;
+    const inside = (t[1] - t[0]) * Math.hypot(b.x - a.x, b.y - a.y);
+    const pass = !inRect(a, frame) && !inRect(b, frame);
+    const across = inside >= Math.min(width, height) * PASS_OVER_INSIDE_SHARE;
+    if (pass || across || midAir(i) || midAir(i + 1)) skip.add(i);
   }
   return skip;
 }
@@ -303,6 +319,32 @@ export function legCrossing(
       : Math.atan2(hit.y - inner.y, hit.x - inner.x);
     const { x, y } = slideClear(hit.x, hit.y, r, taken);
     return { x, y, angle: (angle * 180) / Math.PI };
+  }
+  return flightCrossing(pts, skip, role, r, taken);
+}
+
+/**
+ * The drawn leg ends inside the frame (it landed at an airport there): cue
+ * where its undrawn flight would have crossed the frame, headed along it.
+ */
+function flightCrossing(
+  pts: readonly { x: number; y: number }[],
+  skip: ReadonlySet<number>,
+  role: "out" | "back",
+  r: Rect,
+  taken: readonly EdgeCue[]
+): EdgeCue | null {
+  const hops = [...skip].sort((p, q) => (role === "out" ? q - p : p - q));
+  for (const i of hops) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    // Only a flight that lands (out) or takes off (back) inside the frame.
+    if (!inRect(role === "out" ? b : a, r)) continue;
+    const t = clipParams(a, b, r);
+    if (!t) continue;
+    const at = role === "out" ? t[0] : t[1];
+    const { x, y } = slideClear(a.x + (b.x - a.x) * at, a.y + (b.y - a.y) * at, r, taken);
+    return { x, y, angle: (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI };
   }
   return null;
 }

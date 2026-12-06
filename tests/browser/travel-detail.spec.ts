@@ -80,6 +80,35 @@ test("an overseas trip frames the destination, names it, and keeps a long itiner
   expect(box.y + box.h).toBeLessThanOrEqual(geometry.vb.h);
   expect(Math.max(box.w, box.h)).toBeGreaterThan(Math.min(geometry.vb.w, geometry.vb.h) * 0.25);
 
+  // No flight is drawn across the frame at this width: every straight piece
+  // of the dashed way back (and of every other day) shows at most a short
+  // stretch inside it — a flight line once slashed edge to edge on phones.
+  const slashes = await sketch.evaluate((svg) => {
+    const vb = (svg as SVGSVGElement).viewBox.baseVal;
+    const limit = Math.min(vb.width, vb.height) * 0.35;
+    const found: string[] = [];
+    for (const path of svg.querySelectorAll<SVGPathElement>("path[data-day]")) {
+      const cmds = [...(path.getAttribute("d") ?? "").matchAll(/([ML])([\d.-]+) ([\d.-]+)/g)];
+      for (let i = 1; i < cmds.length; i++) {
+        if (cmds[i][1] !== "L") continue;
+        const ax = Number(cmds[i - 1][2]);
+        const ay = Number(cmds[i - 1][3]);
+        const bx = Number(cmds[i][2]);
+        const by = Number(cmds[i][3]);
+        const len = Math.hypot(bx - ax, by - ay);
+        let inside = 0;
+        for (let s = 0; s < 100; s++) {
+          const x = ax + ((bx - ax) * (s + 0.5)) / 100;
+          const y = ay + ((by - ay) * (s + 0.5)) / 100;
+          if (x > 0 && x < vb.width && y > 0 && y < vb.height) inside += len / 100;
+        }
+        if (inside >= limit) found.push(`${path.getAttribute("data-day")} ${Math.round(inside)}px`);
+      }
+    }
+    return found;
+  });
+  expect(slashes).toEqual([]);
+
   // Japanese reference cities give the bare lines a place, and the clipped
   // flights say where they lead and how far.
   await expect(sketch.locator("g[data-ref]")).not.toHaveCount(0);
