@@ -679,6 +679,15 @@ export const transactions = pgTable(
     categorizedAt: timestamp("categorized_at"),
     rawTitle: text("raw_title").notNull(),
     rawText: text("raw_text").notNull(),
+    // Foreign-currency payments (외화통장 / 해외 결제). All NULL on KRW rows;
+    // `amount` above is then the KRW conversion (rounded) at `fxRate`, the
+    // KRW-per-unit rate of `fxRateDate` (the rate's actual KST day, which can
+    // precede the payment day when the provider had no quote that day).
+    originalCurrency: text("original_currency"), // ISO 4217, e.g. 'JPY'
+    originalAmount: numeric("original_amount"),
+    fxRate: numeric("fx_rate"),
+    fxRateDate: text("fx_rate_date"), // YYYY-MM-DD
+    fxRateSource: text("fx_rate_source"), // 'frankfurter'
     transactedAt: timestamp("transacted_at").notNull(),
     createdAt: timestamp("created_at").notNull(),
   },
@@ -686,6 +695,25 @@ export const transactions = pgTable(
     index("idx_transaction_user_transacted").on(table.userId, table.transactedAt),
     uniqueIndex("idx_transaction_user_log").on(table.userId, table.notificationLogId),
   ]
+);
+
+// ============ FX Rates (foreign-currency → KRW cache) ============
+// Shared, not per user: a daily rate is public data. `date` is the KST day
+// that was asked for, `rateDate` the day the provider actually quoted (a
+// weekend or holiday can resolve to an earlier day). Only final quotes are
+// stored, so a row is never refetched.
+export const fxRates = pgTable(
+  "fx_rates",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    currency: text("currency").notNull(), // ISO 4217 base, quoted in KRW
+    date: text("date").notNull(), // requested KST day, YYYY-MM-DD
+    rateDate: text("rate_date").notNull(), // provider's quote day, YYYY-MM-DD
+    rate: numeric("rate").notNull(), // KRW per 1 unit of `currency`
+    source: text("source").notNull(),
+    fetchedAt: timestamp("fetched_at").notNull(),
+  },
+  (table) => [uniqueIndex("idx_fx_rates_currency_date").on(table.currency, table.date)]
 );
 
 // ============ Account Roles (Spending Classification) ============
