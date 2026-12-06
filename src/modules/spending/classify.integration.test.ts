@@ -12,7 +12,15 @@ const ME = "김호준";
 async function insertTx(
   db: TestDb,
   userId: string,
-  row: { type: string; amount: number; merchant: string; accountName: string; at: string }
+  row: {
+    type: string;
+    amount: number;
+    merchant: string;
+    accountName: string;
+    at: string;
+    originalCurrency?: string;
+    originalAmount?: string;
+  }
 ) {
   const at = new Date(row.at);
   const [log] = await db
@@ -27,6 +35,8 @@ async function insertTx(
     merchant: row.merchant,
     accountName: row.accountName,
     isSelfTransfer: row.merchant === ME,
+    originalCurrency: row.originalCurrency ?? null,
+    originalAmount: row.originalAmount ?? null,
     rawTitle: "",
     rawText: "",
     transactedAt: at,
@@ -177,6 +187,78 @@ describe("bucketSql pooled-account mirror check against PostgreSQL", () => {
       "withdrawal:카카오T일반택시_0:spending",
       "cancel:카카오T택시_가승인:ignore",
       "withdrawal:가게:spending",
+    ]);
+  });
+
+  it("voids a foreign payment by original currency and amount, not by KRW", async () => {
+    const db = ctx.db();
+    const owner = await insertTestUser(db, { tossMyName: ME });
+    const card = "토스뱅크 체크카드";
+    // 1,428 JPY paid at one day's rate, cancelled days later at another.
+    await insertTx(db, owner, {
+      type: "withdrawal",
+      amount: 13_238,
+      merchant: "YOKOHAMAAKARENGA",
+      accountName: card,
+      at: "2026-11-13T03:00:00Z",
+      originalCurrency: "JPY",
+      originalAmount: "1428",
+    });
+    await insertTx(db, owner, {
+      type: "cancel",
+      amount: 13_100,
+      merchant: "YOKOHAMAAKARENGA",
+      accountName: card,
+      at: "2026-11-16T03:00:00Z",
+      originalCurrency: "JPY",
+      originalAmount: "1428",
+    });
+    // Same KRW amount but a KRW cancel must not void a foreign payment …
+    await insertTx(db, owner, {
+      type: "withdrawal",
+      amount: 5_000,
+      merchant: "BAR",
+      accountName: card,
+      at: "2026-11-13T04:00:00Z",
+      originalCurrency: "JPY",
+      originalAmount: "540",
+    });
+    await insertTx(db, owner, {
+      type: "cancel",
+      amount: 5_000,
+      merchant: "BAR",
+      accountName: card,
+      at: "2026-11-13T05:00:00Z",
+    });
+    // … nor a foreign cancel of another currency void a KRW payment.
+    await insertTx(db, owner, {
+      type: "withdrawal",
+      amount: 7_000,
+      merchant: "가게",
+      accountName: card,
+      at: "2026-11-14T00:00:00Z",
+    });
+    await insertTx(db, owner, {
+      type: "cancel",
+      amount: 7_000,
+      merchant: "가게",
+      accountName: card,
+      at: "2026-11-14T01:00:00Z",
+      originalCurrency: "JPY",
+      originalAmount: "750",
+    });
+
+    const rows = await db
+      .select({ merchant: transactions.merchant, type: transactions.type, bucket: bucketSql(ME) })
+      .from(transactions)
+      .leftJoin(accountRoles, accountRolesJoinOn)
+      .where(and(eq(transactions.userId, owner), eq(transactions.type, "withdrawal")))
+      .orderBy(asc(transactions.transactedAt));
+
+    expect(rows.map((r) => `${r.merchant}:${r.bucket}`)).toEqual([
+      "YOKOHAMAAKARENGA:ignore",
+      "BAR:spending",
+      "가게:spending",
     ]);
   });
 });

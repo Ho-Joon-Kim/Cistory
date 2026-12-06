@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { renderTemplate } from "@/lib/facts/template";
+import { formatMonthDay } from "@/lib/format";
 import type { TransactionItem } from "./hooks";
 import type { MonthlyBarDataPoint } from "./types";
 import {
@@ -7,6 +8,8 @@ import {
   chartSplitFact,
   displayNotificationTitle,
   type FlagContext,
+  foreignAmount,
+  fxRateLine,
   groupLedger,
   type HeroModel,
   heroPaceFact,
@@ -40,6 +43,10 @@ function tx(partial: Partial<TransactionItem> & Pick<TransactionItem, "id">): Tr
     category: "food",
     categorySource: "ai",
     categoryConfidence: 95,
+    originalCurrency: null,
+    originalAmount: null,
+    fxRate: null,
+    fxRateDate: null,
     isRefund: false,
     ...partial,
   };
@@ -331,5 +338,31 @@ describe("refundFlag scoped to a row", () => {
     expect(r).toContain("이 환불 4건 133,800원");
     expect(r).toContain("모두 5건 172,200원");
     expect(refundFlag(ctx, { count: 5, total: 172_200 }).reason).not.toContain("모두");
+  });
+});
+
+describe("foreign-currency rows", () => {
+  const yen = tx({
+    id: "fx",
+    amount: 13_238,
+    originalCurrency: "JPY",
+    originalAmount: 1428,
+    fxRate: 9.27,
+    fxRateDate: "2026-11-13",
+  });
+
+  it("shows the paid amount next to the KRW conversion", () => {
+    expect(foreignAmount(yen)).toBe("¥1,428");
+    expect(foreignAmount(tx({ id: "hk", originalCurrency: "HKD", originalAmount: 2562.5 }))).toBe(
+      "HK$2,562.50"
+    );
+    expect(foreignAmount(tx({ id: "krw" }))).toBeNull();
+  });
+
+  it("states the rate and the day it was quoted", () => {
+    // The rate day reads like every other date (the year only when it isn't this one).
+    expect(fxRateLine(yen)).toBe(`1 JPY = 9.27원 · ${formatMonthDay("2026-11-13")} 환율`);
+    expect(fxRateLine({ ...yen, fxRateDate: null })).toBe("1 JPY = 9.27원");
+    expect(fxRateLine(tx({ id: "krw" }))).toBeNull();
   });
 });

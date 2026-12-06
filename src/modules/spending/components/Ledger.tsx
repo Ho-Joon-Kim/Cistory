@@ -20,6 +20,8 @@ import {
 import type { TransactionItem } from "../hooks";
 import {
   type FlagContext,
+  foreignAmount,
+  fxRateLine,
   type LedgerDay,
   type LedgerRow,
   refundFlag,
@@ -77,7 +79,18 @@ function classification(tx: TransactionItem): string {
   if (!tx.category) return "분류 중";
   const label = EXPENSE_CATEGORY_LABELS[tx.category];
   if (tx.categorySource === "manual") return `${label} · 직접 지정`;
+  if (tx.categorySource === "rule") return `${label} · 자동 지정`;
   return tx.categoryConfidence !== null ? `${label} · AI 신뢰도 ${tx.categoryConfidence}%` : label;
+}
+
+function foreignRows(tx: TransactionItem): { k: string; v: string }[] {
+  const amount = foreignAmount(tx);
+  if (!amount) return [];
+  const rate = fxRateLine(tx);
+  return [
+    { k: "결제 금액", v: `${amount} · ${formatWon(tx.amount)}` },
+    ...(rate ? [{ k: "환율", v: rate }] : []),
+  ];
 }
 
 function KeyValues({ rows }: { rows: { k: string; v: string }[] }) {
@@ -248,6 +261,7 @@ function RowButton({
   const meta = [
     tx.bucket === "spending" && tx.category ? SPENDING_CATEGORY_LABELS[tx.category] : null,
     tx.bucket === "spending" && !tx.category ? "분류 중" : null,
+    foreignAmount(tx),
     tx.accountName,
   ].filter(Boolean);
   const name = tx.isRefund ? `${tx.merchant.split("_")[0]} 환불` : tx.merchant;
@@ -336,6 +350,7 @@ function RowDetail({
         rows={[
           { k: "알림 원문", v: raw || "(내용 없음)" },
           { k: "계좌", v: tx.accountName },
+          ...foreignRows(tx),
           { k: "시각", v: formatDateTime(new Date(tx.transactedAt)) },
           { k: "분류", v: classification(tx) },
         ]}

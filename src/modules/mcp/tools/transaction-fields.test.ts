@@ -88,4 +88,49 @@ describe("transaction serializer (AE1, R6)", () => {
       "김철수"
     );
   });
+
+  it("passes the foreign-currency fields through without sensitive-read", () => {
+    const foreign = {
+      ...card,
+      id: "t-fx",
+      amount: 13238,
+      merchant: "YOKOHAMAAKARENGA",
+      accountName: "토스뱅크 체크카드",
+      rawTitle: "1,428 JPY 결제",
+      rawText: "토스뱅크 체크카드 | YOKOHAMAAKARENGA 잔액 42,436 JPY",
+      originalCurrency: "JPY",
+      originalAmount: "1428",
+      fxRate: "9.27",
+      fxRateDate: "2026-11-13",
+    };
+    const [fx, krw] = serializeTransactions([foreign, card], accessFromScopes(["read"]));
+    expect(fx).toMatchObject({
+      amount: 13238,
+      merchant: "YOKOHAMAAKARENGA",
+      originalCurrency: "JPY",
+      originalAmount: 1428,
+      fxRate: 9.27,
+      fxRateDate: "2026-11-13",
+      isPersonalTransfer: false,
+    });
+    expect(krw).toMatchObject({
+      originalCurrency: null,
+      originalAmount: null,
+      fxRate: null,
+      fxRateDate: null,
+    });
+  });
+
+  it("masks the sender of a foreign-currency deposit into the 외화통장", () => {
+    const fxDeposit = {
+      ...received,
+      id: "t-fx-in",
+      rawTitle: "2,000.00 HKD 입금",
+      rawText: "김철수 → 내 외화통장",
+      accountName: "내 외화통장",
+    };
+    const [row] = serializeTransactions([fxDeposit], accessFromScopes(["read"]));
+    expect(row.merchant).toBe(MASK);
+    expect(row.isPersonalTransfer).toBe(true);
+  });
 });

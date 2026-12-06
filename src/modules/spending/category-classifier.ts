@@ -93,6 +93,8 @@ export function buildExpenseClassificationPrompt(items: ExpenseClassificationInp
 - travel: 숙박, 항공, 여행
 - other: 판단하기 어렵거나 어느 항목에도 속하지 않음
 
+해외 결제는 rawTitle에 외화 금액(예: "1,428 JPY 결제")이 있고 amount는 원화 환산액입니다. 가맹점명이 영문 약어일 수 있으니(예: JR EAST → transport) 현지 가맹점으로 판단하세요.
+
 각 입력의 id를 보존하고 JSON만 반환하세요. 형식:
 {"classifications":[{"id":"...","category":"food","confidence":90}]}
 

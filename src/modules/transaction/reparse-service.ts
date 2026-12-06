@@ -15,11 +15,31 @@
 import { and, desc, eq, gte, lte } from "drizzle-orm";
 import type { Database } from "@/db";
 import { notificationLogs, transactions } from "@/db/schema";
+import { toKstCalendarDate } from "@/lib/date-key";
 import { toLocalDateString } from "@/lib/utils";
-import { parseTossNotification } from "@/modules/transaction/parser";
+import {
+  amountIdentity,
+  createFxConverter,
+  type FxConverter,
+  parsedAmountIdentity,
+  resolveTransactionColumns,
+  ruleCategory,
+} from "@/modules/transaction/fx";
+import {
+  matchForeignTitle,
+  type ParsedNotification,
+  parseAnyTossNotification,
+} from "@/modules/transaction/parser";
 import { decodeNotificationPayload } from "@/modules/transaction/payload";
 
 export type ReparseAction = "create" | "update" | "skip";
+export type ReparseSkipCode =
+  | "unreadable"
+  | "no_title"
+  | "no_pattern"
+  | "duplicate"
+  | "unchanged"
+  | "fx_pending";
 
 export interface ReparseItem {
   logId: string;
@@ -28,12 +48,18 @@ export interface ReparseItem {
   receivedAt: string;
   action: ReparseAction;
   reason?: string;
+  /** Machine-readable form of `reason` for skips. */
+  skipCode?: ReparseSkipCode;
   parsed?: {
     type: string;
-    amount: number;
+    /** KRW; for a foreign row the conversion (absent until converted). */
+    amount?: number;
     merchant: string;
     accountName: string;
     isSelfTransfer: boolean;
+    /** Foreign rows only. */
+    originalCurrency?: string;
+    originalAmount?: number;
   };
 }
 
@@ -43,6 +69,10 @@ export interface ReparseTotals {
   updated: number;
   skipped: number;
   failed: number;
+  /** Foreign-currency logs left unconverted (no rate yet); counted in skipped. */
+  fxPending: number;
+  /** KST days of rows created/updated by a non-dry run (for overview invalidation). */
+  changedDays: string[];
 }
 
 export interface ReparseProgress extends ReparseTotals {
@@ -60,11 +90,16 @@ export interface ReparseOptions {
   onProgress?: (p: ReparseProgress) => void;
   /** Emitted once per create/update so callers can stream items. */
   onItem?: (item: ReparseItem) => void;
+  /** Only consider foreign-currency notifications ("1,428 JPY 결제" …). */
+  foreignOnly?: boolean;
+  /** Foreign → KRW conversion; defaults to fx_rates cache + Frankfurter. */
+  fx?: FxConverter;
 }
 
 interface TxKey {
   ymd: string;
-  amount: number;
+  /** `amountIdentity`: KRW amount, or original currency + amount. */
+  amount: string;
   merchant: string;
   type: string;
   /**
@@ -106,14 +141,15 @@ export async function reparseNotifications(
   userId: string,
   options: ReparseOptions
 ): Promise<ReparseTotals> {
-  const { dryRun, from, to, tossMyName, onProgress, onItem } = options;
+  const { dryRun, from, to, tossMyName, onProgress, onItem, foreignOnly } = options;
+  const fx = options.fx ?? createFxConverter(db);
 
   // ── Load logs ──
   const logWhere = [eq(notificationLogs.userId, userId)];
   if (from) logWhere.push(gte(notificationLogs.receivedAt, from));
   if (to) logWhere.push(lte(notificationLogs.receivedAt, to));
 
-  const logs = await db
+  const allLogs = await db
     .select({
       id: notificationLogs.id,
       rawPayload: notificationLogs.rawPayload,
@@ -122,6 +158,7 @@ export async function reparseNotifications(
     .from(notificationLogs)
     .where(and(...logWhere))
     .orderBy(desc(notificationLogs.receivedAt));
+  const logs = foreignOnly ? allLogs.filter(isForeignLog) : allLogs;
 
   // ── Index existing transactions (P5 fix: batched instead of per-log) ──
   const existingTxByLogId = new Map<
@@ -132,6 +169,8 @@ export async function reparseNotifications(
       amount: number;
       merchant: string;
       accountName: string;
+      originalCurrency: string | null;
+      originalAmount: string | null;
       transactedAt: Date;
     }
   >();
@@ -152,6 +191,8 @@ export async function reparseNotifications(
       amount: transactions.amount,
       merchant: transactions.merchant,
       accountName: transactions.accountName,
+      originalCurrency: transactions.originalCurrency,
+      originalAmount: transactions.originalAmount,
       rawText: transactions.rawText,
       transactedAt: transactions.transactedAt,
     })
@@ -162,7 +203,7 @@ export async function reparseNotifications(
     existingTxByLogId.set(tx.notificationLogId, tx);
     const key = txWindowKey({
       ymd: dateToYmd(tx.transactedAt),
-      amount: tx.amount,
+      amount: amountIdentity(tx),
       merchant: tx.merchant,
       type: tx.type,
       rawText: tx.rawText,
@@ -182,7 +223,10 @@ export async function reparseNotifications(
     updated: 0,
     skipped: 0,
     failed: 0,
+    fxPending: 0,
+    changedDays: [],
   };
+  const changedDays = new Set<string>();
 
   const DUP_WINDOW_MS = 2 * 60 * 1000;
 
@@ -202,6 +246,7 @@ export async function reparseNotifications(
         receivedAt: log.receivedAt.toISOString(),
         action: "skip",
         reason: "알림 형식을 읽을 수 없음",
+        skipCode: "unreadable",
       });
       onProgress?.({ ...totals, processed: i + 1 });
       continue;
@@ -219,13 +264,14 @@ export async function reparseNotifications(
         receivedAt: log.receivedAt.toISOString(),
         action: "skip",
         reason: "제목 없음",
+        skipCode: "no_title",
       });
       onProgress?.({ ...totals, processed: i + 1 });
       continue;
     }
 
-    const parsed = parseTossNotification(title, text, { myName: tossMyName });
-    if (!parsed) {
+    const parsedNotification = parseAnyTossNotification(title, text, { myName: tossMyName });
+    if (!parsedNotification) {
       totals.skipped++;
       onItem?.({
         logId: log.id,
@@ -234,10 +280,13 @@ export async function reparseNotifications(
         receivedAt: log.receivedAt.toISOString(),
         action: "skip",
         reason: "분석 불가 (인식할 수 없는 알림 형식)",
+        skipCode: "no_pattern",
       });
       onProgress?.({ ...totals, processed: i + 1 });
       continue;
     }
+    const parsed = itemParsed(parsedNotification);
+    const identity = parsedAmountIdentity(parsedNotification);
 
     // Duplicate check: same-amount same-merchant same-type same-body, received within
     // ±2min, and linked to a *different* log. Day buckets are a lookup
@@ -253,7 +302,7 @@ export async function reparseNotifications(
         txByWindowKey.get(
           txWindowKey({
             ymd,
-            amount: parsed.amount,
+            amount: identity,
             merchant: parsed.merchant,
             type: parsed.type,
             rawText: text,
@@ -274,6 +323,7 @@ export async function reparseNotifications(
         receivedAt: log.receivedAt.toISOString(),
         action: "skip",
         reason: "중복 거래 (±2분 내 동일 금액/가맹점)",
+        skipCode: "duplicate",
         parsed,
       });
       onProgress?.({ ...totals, processed: i + 1 });
@@ -287,7 +337,7 @@ export async function reparseNotifications(
       action = "create";
     } else if (
       existing.type === parsed.type &&
-      existing.amount === parsed.amount &&
+      amountIdentity(existing) === identity &&
       existing.merchant === parsed.merchant &&
       existing.accountName === parsed.accountName
     ) {
@@ -305,11 +355,34 @@ export async function reparseNotifications(
         receivedAt: log.receivedAt.toISOString(),
         action: "skip",
         reason: "변경 없음",
+        skipCode: "unchanged",
         parsed,
       });
       onProgress?.({ ...totals, processed: i + 1 });
       continue;
     }
+
+    // Foreign rows are converted only when written: an unchanged existing row
+    // keeps the rate it was stored with.
+    const resolved = await resolveTransactionColumns(parsedNotification, log.receivedAt, fx);
+    if (!resolved.ok) {
+      totals.skipped++;
+      totals.fxPending++;
+      onItem?.({
+        logId: log.id,
+        title,
+        text,
+        receivedAt: log.receivedAt.toISOString(),
+        action: "skip",
+        reason: "환율을 가져오지 못함 (다음 재분석 때 다시 시도)",
+        skipCode: "fx_pending",
+        parsed,
+      });
+      onProgress?.({ ...totals, processed: i + 1 });
+      continue;
+    }
+    const columns = resolved.columns;
+    parsed.amount = columns.amount;
 
     if (action === "create") totals.created++;
     else totals.updated++;
@@ -320,7 +393,7 @@ export async function reparseNotifications(
     // each pass the check and both create a transaction.
     const selfKey = txWindowKey({
       ymd: dateToYmd(log.receivedAt),
-      amount: parsed.amount,
+      amount: identity,
       merchant: parsed.merchant,
       type: parsed.type,
       rawText: text,
@@ -340,34 +413,30 @@ export async function reparseNotifications(
     });
 
     if (!dryRun) {
+      const createdAt = new Date();
+      const category = ruleCategory(parsedNotification);
       try {
         await db
           .insert(transactions)
           .values({
             userId,
             notificationLogId: log.id,
-            type: parsed.type,
-            amount: parsed.amount,
-            merchant: parsed.merchant,
-            accountName: parsed.accountName,
-            isSelfTransfer: parsed.isSelfTransfer,
+            ...columns,
+            ...(category ? { category, categorySource: "rule", categorizedAt: createdAt } : {}),
             rawTitle: title,
             rawText: text,
             transactedAt: log.receivedAt,
-            createdAt: new Date(),
+            createdAt,
           })
           .onConflictDoUpdate({
             target: [transactions.userId, transactions.notificationLogId],
             set: {
-              type: parsed.type,
-              amount: parsed.amount,
-              merchant: parsed.merchant,
-              accountName: parsed.accountName,
-              isSelfTransfer: parsed.isSelfTransfer,
+              ...columns,
               rawTitle: title,
               rawText: text,
             },
           });
+        changedDays.add(toKstCalendarDate(log.receivedAt));
       } catch {
         totals.failed++;
       }
@@ -376,5 +445,27 @@ export async function reparseNotifications(
     onProgress?.({ ...totals, processed: i + 1 });
   }
 
+  totals.changedDays = [...changedDays].sort();
   return totals;
+}
+
+function isForeignLog(log: { rawPayload: string }): boolean {
+  try {
+    return matchForeignTitle(decodeNotificationPayload(log.rawPayload).title) !== null;
+  } catch {
+    return false;
+  }
+}
+
+function itemParsed(parsed: ParsedNotification): NonNullable<ReparseItem["parsed"]> {
+  const tx = parsed.tx;
+  const common = {
+    type: tx.type,
+    merchant: tx.merchant,
+    accountName: tx.accountName,
+    isSelfTransfer: tx.isSelfTransfer,
+  };
+  return parsed.kind === "krw"
+    ? { ...common, amount: parsed.tx.amount }
+    : { ...common, originalCurrency: parsed.tx.currency, originalAmount: parsed.tx.originalAmount };
 }

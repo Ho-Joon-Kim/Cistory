@@ -9,6 +9,8 @@ import { iGa } from "@/lib/facts/template";
 import type { Fact, FactRow } from "@/lib/facts/types";
 import {
   formatDateRange,
+  formatForeignAmount,
+  formatMonthDay,
   formatShare,
   formatTime,
   formatWon,
@@ -894,4 +896,25 @@ export function forecastRows(trend: SpendingTrendResponse, model: TrendModel): F
     );
   if (drivers.length > 0) rows.push({ label: "많이 쓴 곳", value: drivers.join(" · ") });
   return rows;
+}
+
+// ── Foreign-currency rows ───────────────────────────────────────────────────
+
+/** `¥1,428` for a foreign-currency row (its `amount` is the KRW conversion), else null. */
+export function foreignAmount(
+  tx: Pick<TransactionItem, "originalCurrency" | "originalAmount">
+): string | null {
+  if (!tx.originalCurrency || tx.originalAmount == null) return null;
+  return formatForeignAmount(tx.originalAmount, tx.originalCurrency);
+}
+
+const fxRateFormatter = new Intl.NumberFormat("ko-KR", { maximumFractionDigits: 4 });
+
+/** `1 JPY = 9.27원 · 11월 13일 환율`, or null for a KRW row. */
+export function fxRateLine(
+  tx: Pick<TransactionItem, "originalCurrency" | "fxRate" | "fxRateDate">
+): string | null {
+  if (!tx.originalCurrency || tx.fxRate == null) return null;
+  const rate = `1 ${tx.originalCurrency} = ${fxRateFormatter.format(tx.fxRate)}원`;
+  return tx.fxRateDate ? `${rate} · ${formatMonthDay(tx.fxRateDate)} 환율` : rate;
 }

@@ -9,7 +9,7 @@
  * Returns stored notification logs for inspection.
  */
 
-import { and, desc, eq, gte, lte } from "drizzle-orm";
+import { and, desc, eq, gte, isNull, lte } from "drizzle-orm";
 import { type NextRequest, NextResponse } from "next/server";
 import { getDb } from "@/db";
 import { notificationLogs, transactions } from "@/db/schema";
@@ -20,9 +20,16 @@ import {
   logIngestionFailure,
   verifyApiKey,
 } from "@/lib/api-auth";
+import { toKstCalendarDate } from "@/lib/date-key";
 import { logger } from "@/lib/logger";
 import { recordSourceSuccess } from "@/modules/data-status/telemetry";
-import { parseTossNotification } from "@/modules/transaction/parser";
+import {
+  createFxConverter,
+  originalAmountText,
+  resolveTransactionColumns,
+  ruleCategory,
+} from "@/modules/transaction/fx";
+import { type ParsedNotification, parseAnyTossNotification } from "@/modules/transaction/parser";
 import { decodeNotificationPayload } from "@/modules/transaction/payload";
 
 export async function POST(request: NextRequest) {
@@ -84,12 +91,13 @@ export async function POST(request: NextRequest) {
       })
       .returning({ id: notificationLogs.id });
 
-    // Try parsing as a transaction (출금/입금/결제/송금수신)
-    let parsed = null;
+    // Try parsing as a transaction (출금/입금/결제/송금수신, KRW or foreign currency)
+    let parsed: ParsedNotification | null = null;
     let parseSkipReason: string | null = null;
     let parseTitleLen = 0;
     let parseTextLen = 0;
     let parseError: string | null = null;
+    let fxContext: { currency: string; date: string } | null = null;
     try {
       const { title, text } = decodeNotificationPayload(rawPayload);
       parseTitleLen = title.length;
@@ -103,7 +111,7 @@ export async function POST(request: NextRequest) {
       if (!title) {
         parseSkipReason = "no_title";
       } else {
-        parsed = parseTossNotification(title, text, { myName: tossMyName });
+        parsed = parseAnyTossNotification(title, text, { myName: tossMyName });
         if (!parsed) {
           parseSkipReason = "no_pattern_match";
         } else {
@@ -113,16 +121,28 @@ export async function POST(request: NextRequest) {
           // can't catch them — without this, every retry double-counts the
           // spend. The body must match too: retries repeat it exactly, while
           // real back-to-back purchases differ in the trailing card balance.
+          // A foreign row's identity is its original currency + amount (the
+          // KRW amount isn't known before conversion).
           const DUP_WINDOW_MS = 2 * 60 * 1000;
+          const amountMatch =
+            parsed.kind === "krw"
+              ? and(
+                  eq(transactions.amount, parsed.tx.amount),
+                  isNull(transactions.originalCurrency)
+                )
+              : and(
+                  eq(transactions.originalCurrency, parsed.tx.currency),
+                  eq(transactions.originalAmount, originalAmountText(parsed.tx.originalAmount))
+                );
           const dup = await db
             .select({ id: transactions.id })
             .from(transactions)
             .where(
               and(
                 eq(transactions.userId, userId),
-                eq(transactions.type, parsed.type),
-                eq(transactions.amount, parsed.amount),
-                eq(transactions.merchant, parsed.merchant),
+                eq(transactions.type, parsed.tx.type),
+                amountMatch,
+                eq(transactions.merchant, parsed.tx.merchant),
                 eq(transactions.rawText, text),
                 gte(transactions.transactedAt, new Date(now.getTime() - DUP_WINDOW_MS)),
                 lte(transactions.transactedAt, new Date(now.getTime() + DUP_WINDOW_MS))
@@ -134,19 +154,29 @@ export async function POST(request: NextRequest) {
             parseSkipReason = "duplicate_within_2min";
             parsed = null;
           } else {
-            await db.insert(transactions).values({
-              userId,
-              notificationLogId: inserted.id,
-              type: parsed.type,
-              amount: parsed.amount,
-              merchant: parsed.merchant,
-              accountName: parsed.accountName,
-              isSelfTransfer: parsed.isSelfTransfer,
-              rawTitle: title,
-              rawText: text,
-              transactedAt: now,
-              createdAt: now,
-            });
+            if (parsed.kind === "foreign") {
+              fxContext = { currency: parsed.tx.currency, date: toKstCalendarDate(now) };
+            }
+            // Cache first, then one provider request with a 5 s timeout. On
+            // failure the raw log stays stored and the nightly reparse (or the
+            // backfill script) converts it later — no placeholder row.
+            const resolved = await resolveTransactionColumns(parsed, now, createFxConverter(db));
+            if (!resolved.ok) {
+              parseSkipReason = resolved.reason;
+              parsed = null;
+            } else {
+              const category = ruleCategory(parsed);
+              await db.insert(transactions).values({
+                userId,
+                notificationLogId: inserted.id,
+                ...resolved.columns,
+                ...(category ? { category, categorySource: "rule", categorizedAt: now } : {}),
+                rawTitle: title,
+                rawText: text,
+                transactedAt: now,
+                createdAt: now,
+              });
+            }
           }
         }
       }
@@ -159,7 +189,11 @@ export async function POST(request: NextRequest) {
     }
 
     if (parsed) {
-      logger.info("Toss notification parsed", { userId, type: parsed.type });
+      logger.info("Toss notification parsed", {
+        userId,
+        type: parsed.tx.type,
+        ...(fxContext ? { currency: fxContext.currency } : {}),
+      });
     } else {
       logger.warn("Toss notification parse skipped", {
         userId,
@@ -167,6 +201,7 @@ export async function POST(request: NextRequest) {
         titleLen: parseTitleLen,
         textLen: parseTextLen,
         error: parseError,
+        ...(fxContext ?? {}),
       });
     }
 

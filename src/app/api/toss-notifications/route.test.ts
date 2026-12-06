@@ -4,10 +4,24 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // Records every db.insert(...).values(...) so we can assert what was persisted.
 // vi.hoisted is required: vi.mock factories are hoisted above imports, so the
 // closure can't reference a plain `const` (TDZ).
-const { insertCalls, selectState } = vi.hoisted(() => ({
+const { insertCalls, selectState, fxState } = vi.hoisted(() => ({
   insertCalls: [] as Array<{ table: unknown; values: unknown }>,
-  // Rows returned by db.select() chains (the ±2min duplicate lookup).
+  // Rows returned by db.select() chains (the ±2min duplicate lookup and the
+  // fx_rates cache lookup).
   selectState: { rows: [] as unknown[] },
+  fxState: {
+    calls: [] as Array<{ currency: string; date: string }>,
+    result: { ok: true, rate: 9.27, rateDate: "2026-11-13", source: "frankfurter" } as unknown,
+  },
+}));
+
+vi.mock("@/lib/adapters/fx/frankfurter", () => ({
+  createFrankfurterAdapter: () => ({
+    getRate: async (currency: string, date: string) => {
+      fxState.calls.push({ currency, date });
+      return fxState.result;
+    },
+  }),
 }));
 
 vi.mock("@/db", async (importOriginal) => {
@@ -19,7 +33,10 @@ vi.mock("@/db", async (importOriginal) => {
         values: (vals: unknown) => {
           insertCalls.push({ table, values: vals });
           const rows = [{ id: 1 }];
-          return Object.assign(Promise.resolve(rows), { returning: () => Promise.resolve(rows) });
+          return Object.assign(Promise.resolve(rows), {
+            returning: () => Promise.resolve(rows),
+            onConflictDoNothing: () => Promise.resolve([]),
+          });
         },
       }),
       select: () => ({
@@ -65,6 +82,8 @@ describe("POST /api/toss-notifications", () => {
     vi.mocked(verifyApiKey).mockResolvedValue({ id: "u1", tossMyName: "홍길동" });
     insertCalls.length = 0;
     selectState.rows = [];
+    fxState.calls.length = 0;
+    fxState.result = { ok: true, rate: 9.27, rateDate: "2026-11-13", source: "frankfurter" };
   });
 
   it("persists a parsed transaction from a recognized notification", async () => {
@@ -127,6 +146,91 @@ describe("POST /api/toss-notifications", () => {
 
     expect(res.status).toBe(200);
     await expect(res.json()).resolves.toMatchObject({ transactionParsed: false });
+    expect(insertCalls.some((c) => c.table === transactions)).toBe(false);
+  });
+
+  it("converts a foreign-currency card payment to KRW and keeps the original amount", async () => {
+    const res = await POST(
+      postRequest(
+        JSON.stringify({
+          title: "1,428 JPY 결제",
+          text: "토스뱅크 체크카드 | YOKOHAMAAKARENGA 잔액 42,436 JPY",
+        })
+      )
+    );
+
+    await expect(res.json()).resolves.toMatchObject({ transactionParsed: true });
+    expect(fxState.calls).toEqual([{ currency: "JPY", date: expect.any(String) }]);
+    const txInsert = insertCalls.find((c) => c.table === transactions);
+    expect(txInsert?.values).toMatchObject({
+      type: "withdrawal",
+      amount: 13238, // round(1428 × 9.27)
+      merchant: "YOKOHAMAAKARENGA",
+      accountName: "토스뱅크 체크카드",
+      originalCurrency: "JPY",
+      originalAmount: "1428",
+      fxRate: "9.27",
+      fxRateDate: "2026-11-13",
+      fxRateSource: "frankfurter",
+    });
+    expect(txInsert?.values).not.toHaveProperty("category");
+  });
+
+  it("files an overseas ATM withdrawal as travel spending by rule", async () => {
+    await POST(
+      postRequest(
+        JSON.stringify({
+          title: "10,000 JPY 출금",
+          text: "토스뱅크 체크카드 해외 ATM | 계좌 잔액 48,264 JPY",
+        })
+      )
+    );
+    const txInsert = insertCalls.find((c) => c.table === transactions);
+    expect(txInsert?.values).toMatchObject({
+      type: "withdrawal",
+      amount: 92700,
+      merchant: "해외 ATM",
+      category: "travel",
+      categorySource: "rule",
+    });
+  });
+
+  it("leaves the notification for a later reparse when no rate is available", async () => {
+    fxState.result = { ok: false, reason: "unavailable" };
+    const res = await POST(
+      postRequest(
+        JSON.stringify({ title: "13,700 JPY 결제", text: "토스뱅크 체크카드 | BAR LIVET" })
+      )
+    );
+
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toMatchObject({ transactionParsed: false });
+    expect(insertCalls.some((c) => c.table === transactions)).toBe(false);
+    // The raw log itself is still stored.
+    expect(insertCalls).toHaveLength(1);
+  });
+
+  it("does not convert a duplicate foreign notification", async () => {
+    selectState.rows = [{ id: "existing-tx" }];
+    await POST(
+      postRequest(
+        JSON.stringify({ title: "13,700 JPY 결제", text: "토스뱅크 체크카드 | BAR LIVET" })
+      )
+    );
+    expect(fxState.calls).toHaveLength(0);
+    expect(insertCalls.some((c) => c.table === transactions)).toBe(false);
+  });
+
+  it("ignores a pending (결제 예약) foreign payment", async () => {
+    await POST(
+      postRequest(
+        JSON.stringify({
+          title: "13,700 JPY 결제 예약",
+          text: "토스뱅크 체크카드로 BAR LIVET에서 쓴 돈은 나중에 출금될 거예요.",
+        })
+      )
+    );
+    expect(fxState.calls).toHaveLength(0);
     expect(insertCalls.some((c) => c.table === transactions)).toBe(false);
   });
 });

@@ -90,6 +90,9 @@ export interface TripTransaction {
   accountName: string;
   category: string | null;
   transactedAt: Date;
+  /** Foreign-currency rows: the paid currency and amount (`amount` is KRW). */
+  originalCurrency?: string | null;
+  originalAmount?: string | number | null;
 }
 
 export interface TripSpending {
@@ -432,6 +435,8 @@ export class TravelService {
           accountName: transactions.accountName,
           category: transactions.category,
           transactedAt: transactions.transactedAt,
+          originalCurrency: transactions.originalCurrency,
+          originalAmount: transactions.originalAmount,
         })
         .from(transactions)
         .leftJoin(accountRoles, accountRolesJoinOn)

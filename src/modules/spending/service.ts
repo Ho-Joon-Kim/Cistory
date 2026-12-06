@@ -364,6 +364,10 @@ export async function getSpendingPeriod(
         category: transactions.category,
         categorySource: transactions.categorySource,
         categoryConfidence: transactions.categoryConfidence,
+        originalCurrency: transactions.originalCurrency,
+        originalAmount: transactions.originalAmount,
+        fxRate: transactions.fxRate,
+        fxRateDate: transactions.fxRateDate,
         bucket: bucket.as("bucket"),
         isRefund: isRefund.as("is_refund"),
       })
@@ -442,7 +446,12 @@ export async function getSpendingPeriod(
   summary.depositCount = summary.incomeCount;
 
   return {
-    transactions: items.map((row) => ({ ...row, isRefund: Boolean(row.isRefund) })),
+    transactions: items.map((row) => ({
+      ...row,
+      originalAmount: row.originalAmount === null ? null : Number(row.originalAmount),
+      fxRate: row.fxRate === null ? null : Number(row.fxRate),
+      isRefund: Boolean(row.isRefund),
+    })),
     summary,
     hasMore,
     count: items.length,

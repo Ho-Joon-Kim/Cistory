@@ -535,6 +535,9 @@ export { runBootCatchUp, runTripDetection };
  * Reparse today's Toss notifications for all users
  * Runs daily — picks up notifications that failed to parse with older parser versions
  */
+/** How far back the nightly reparse retries unconverted foreign-currency notifications. */
+const FX_RETRY_DAYS = 14;
+
 export async function reparseTodayNotifications() {
   const db = getDb();
 
@@ -555,18 +558,44 @@ export async function reparseTodayNotifications() {
     let totalSkipped = 0;
 
     const { reparseNotifications } = await import("@/modules/transaction/reparse-service");
+    const { createFxConverter } = await import("@/modules/transaction/fx");
+    const { invalidateOverviewDays } = await import("@/modules/overview/write-invalidation");
+    // Foreign-currency notifications whose exchange rate couldn't be fetched
+    // at ingestion are retried here for this many days (fx.ts).
+    const fxRetryFrom = new Date(dayStart.getTime() - FX_RETRY_DAYS * 24 * 60 * 60 * 1000);
+    let totalFxPending = 0;
 
     for (const user of tossUsers) {
       try {
+        const fx = createFxConverter(db);
         const totals = await reparseNotifications(db, user.id, {
           dryRun: false,
           from: dayStart,
           to: dayEnd,
           tossMyName: user.tossMyName,
+          fx,
         });
-        totalCreated += totals.created;
-        totalUpdated += totals.updated;
+        const fxRetry = await reparseNotifications(db, user.id, {
+          dryRun: false,
+          from: fxRetryFrom,
+          to: dayStart,
+          tossMyName: user.tossMyName,
+          foreignOnly: true,
+          fx,
+        });
+        const changedDays = [...totals.changedDays, ...fxRetry.changedDays];
+        if (changedDays.length > 0) {
+          // Rows landing on past days must re-open their ended periods.
+          await invalidateOverviewDays(
+            db,
+            user.id,
+            changedDays.map((day) => ({ from: day, to: day }))
+          );
+        }
+        totalCreated += totals.created + fxRetry.created;
+        totalUpdated += totals.updated + fxRetry.updated;
         totalSkipped += totals.skipped;
+        totalFxPending += totals.fxPending + fxRetry.fxPending;
       } catch (error) {
         logger.error("[Cron] Toss reparse error for user", {
           userId: user.id,
@@ -576,11 +605,12 @@ export async function reparseTodayNotifications() {
       }
     }
 
-    if (totalCreated > 0 || totalUpdated > 0) {
+    if (totalCreated > 0 || totalUpdated > 0 || totalFxPending > 0) {
       logger.info("[Cron] Daily Toss reparse completed", {
         created: totalCreated,
         updated: totalUpdated,
         skipped: totalSkipped,
+        fxPending: totalFxPending,
       });
     }
   } catch (error) {

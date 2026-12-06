@@ -24,7 +24,7 @@ import { getDb } from "@/db";
 import { notificationLogs, transactions, users } from "@/db/schema";
 import { getAuthenticatedUser } from "@/lib/auth-helpers";
 import { logger } from "@/lib/logger";
-import { parseTossNotification } from "@/modules/transaction/parser";
+import { parseAnyTossNotification } from "@/modules/transaction/parser";
 import { type ReparseProgress, reparseNotifications } from "@/modules/transaction/reparse-service";
 
 export async function POST(request: NextRequest) {
@@ -126,8 +126,11 @@ export async function POST(request: NextRequest) {
           }
 
           if (title && text) {
-            const parsed = parseTossNotification(title, text, { myName: tossMyName });
-            if (parsed) continue; // Shouldn't happen after reparse, but safety
+            // A recognised notification is never deletable. After the reparse
+            // this only happens for a foreign-currency one whose exchange rate
+            // couldn't be fetched yet — it must survive to be converted later.
+            const parsed = parseAnyTossNotification(title, text, { myName: tossMyName });
+            if (parsed) continue;
             reason = "패턴 불일치";
           } else if (!title && !text) {
             reason = "title/text 없음";

@@ -38,6 +38,7 @@ const m = vi.hoisted(() => ({
   processNarrativeBatch: vi.fn(),
   // toss reparse collaborator
   reparseNotifications: vi.fn(),
+  invalidateOverviewDays: vi.fn(),
   // db state, set per-test
   dbUsers: [] as Record<string, unknown>[],
   dbExecRows: [] as Record<string, unknown>[],
@@ -136,6 +137,12 @@ vi.mock("@/lib/adapters/ai/claude", () => ({
 vi.mock("@/modules/transaction/reparse-service", () => ({
   reparseNotifications: m.reparseNotifications,
 }));
+vi.mock("@/modules/transaction/fx", () => ({
+  createFxConverter: vi.fn(() => ({ convert: vi.fn() })),
+}));
+vi.mock("@/modules/overview/write-invalidation", () => ({
+  invalidateOverviewDays: m.invalidateOverviewDays,
+}));
 
 import {
   createBootCatchUpJobs,
@@ -195,7 +202,14 @@ beforeEach(() => {
     failed: 0,
   });
   m.processNarrativeBatch.mockResolvedValue({ claimed: 0, generated: 0, failed: 0 });
-  m.reparseNotifications.mockResolvedValue({ created: 0, updated: 0, skipped: 0 });
+  m.reparseNotifications.mockResolvedValue({
+    created: 0,
+    updated: 0,
+    skipped: 0,
+    fxPending: 0,
+    changedDays: [],
+  });
+  m.invalidateOverviewDays.mockResolvedValue(undefined);
 });
 
 describe("runTripDetection", () => {
@@ -668,12 +682,40 @@ describe("reparseTodayNotifications", () => {
     await reparseTodayNotifications();
     vi.useRealTimers();
 
-    expect(m.reparseNotifications).toHaveBeenCalledTimes(1);
+    expect(m.reparseNotifications).toHaveBeenCalledTimes(2);
     const [, userId, opts] = m.reparseNotifications.mock.calls[0];
     expect(userId).toBe("u1");
     expect(opts).toMatchObject({ dryRun: false, tossMyName: "홍길동" });
+    expect(opts.foreignOnly).toBeUndefined();
     expect((opts.from as Date).getTime()).toBe(new Date(2026, 5, 28).getTime());
     expect((opts.to as Date).getTime()).toBe(new Date(2026, 5, 29).getTime());
+    expect(m.invalidateOverviewDays).not.toHaveBeenCalled();
+  });
+
+  it("retries unconverted foreign-currency notifications of the last 14 days", async () => {
+    m.dbUsers = [{ id: "u1", githubLogin: "octocat", tossMyName: null }];
+    m.reparseNotifications
+      .mockResolvedValueOnce({ created: 0, updated: 0, skipped: 0, fxPending: 0, changedDays: [] })
+      .mockResolvedValueOnce({
+        created: 1,
+        updated: 0,
+        skipped: 0,
+        fxPending: 0,
+        changedDays: ["2026-06-20"],
+      });
+
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 5, 28, 10, 0, 0));
+    await reparseTodayNotifications();
+    vi.useRealTimers();
+
+    const [, , retry] = m.reparseNotifications.mock.calls[1];
+    expect(retry).toMatchObject({ dryRun: false, foreignOnly: true });
+    expect((retry.from as Date).getTime()).toBe(new Date(2026, 5, 14).getTime());
+    expect((retry.to as Date).getTime()).toBe(new Date(2026, 5, 28).getTime());
+    expect(m.invalidateOverviewDays).toHaveBeenCalledWith(expect.anything(), "u1", [
+      { from: "2026-06-20", to: "2026-06-20" },
+    ]);
   });
 
   it("does nothing when no users have Toss configured", async () => {

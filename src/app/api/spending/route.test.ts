@@ -30,16 +30,30 @@ const txRow = (id: string, extra: Record<string, unknown> = {}) => ({
   category: "cafe",
   categorySource: "ai",
   categoryConfidence: 0.9,
+  originalCurrency: null,
+  originalAmount: null,
+  fxRate: null,
+  fxRateDate: null,
   bucket: "spending",
   isRefund: null,
   ...extra,
 });
 
+// Postgres hands numeric columns back as strings.
+const foreignRow = {
+  merchant: "YOKOHAMAAKARENGA",
+  amount: 13238,
+  originalCurrency: "JPY",
+  originalAmount: "1428",
+  fxRate: "9.27",
+  fxRateDate: "2026-11-13",
+};
+
 describe("GET /api/spending", () => {
   it("pins the response shape: rows, bucket totals, legacy aliases, flow", async () => {
     const fake = createMockDb([
       [{ tossMyName: "홍길동" }],
-      [txRow("t1"), txRow("t2", { isRefund: true }), txRow("t3")],
+      [txRow("t1", foreignRow), txRow("t2", { isRefund: true }), txRow("t3")],
       [
         { bucket: "spending", total: "3000", count: "3" },
         { bucket: "income", total: "500", count: "1" },
@@ -60,7 +74,13 @@ describe("GET /api/spending", () => {
     expect(res.status).toBe(200);
     expect(body).toMatchObject({ hasMore: true, count: 2, limit: 2, offset: 0 });
     expect(body.transactions).toEqual([
-      { ...txRow("t1"), transactedAt: "2026-11-01T03:00:00.000Z", isRefund: false },
+      {
+        ...txRow("t1", foreignRow),
+        originalAmount: 1428,
+        fxRate: 9.27,
+        transactedAt: "2026-11-01T03:00:00.000Z",
+        isRefund: false,
+      },
       { ...txRow("t2"), transactedAt: "2026-11-01T03:00:00.000Z", isRefund: true },
     ]);
     expect(body.summary).toMatchObject({
