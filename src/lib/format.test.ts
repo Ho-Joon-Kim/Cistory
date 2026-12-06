@@ -6,6 +6,7 @@ import {
   formatDay,
   formatDeltaPercent,
   formatDurationMinutes,
+  formatForeignAmount,
   formatMonthDay,
   formatRelative,
   formatReturn,
@@ -47,6 +48,21 @@ describe("money", () => {
   it("splits compact amounts for hero rendering", () => {
     expect(splitWonCompact(5_417_390)).toEqual({ value: "541.7", unit: "만원" });
     expect(splitWonCompact(9_280)).toEqual({ value: "9,280", unit: "원" });
+  });
+});
+
+describe("foreign amounts", () => {
+  it("shows the currency symbol, decimals only when the amount has them", () => {
+    expect(formatForeignAmount(1428, "JPY")).toBe("¥1,428");
+    expect(formatForeignAmount(2562.5, "HKD")).toBe("HK$2,562.50");
+    expect(formatForeignAmount(2000, "HKD")).toBe("HK$2,000");
+    expect(formatForeignAmount(12.3, "USD")).toBe("US$12.30");
+    expect(formatForeignAmount(-500, "JPY")).toBe(`${MINUS}¥500`);
+  });
+
+  it("spells out a code Intl does not know as a currency", () => {
+    expect(formatForeignAmount(12.5, "XYZ")).toBe("XYZ\u00a012.50");
+    expect(formatForeignAmount(3, "bad!")).toBe("bad! 3");
   });
 });
 

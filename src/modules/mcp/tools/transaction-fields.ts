@@ -26,6 +26,11 @@ export interface McpTransactionRow extends TransferEvidence {
   isRefund?: boolean | null;
   spendingOverride?: string | null;
   overrideNote?: string | null;
+  /** Foreign-currency rows (`amount` is then the KRW conversion). */
+  originalCurrency?: string | null;
+  originalAmount?: number | string | null;
+  fxRate?: number | string | null;
+  fxRateDate?: string | null;
 }
 
 export const TRANSACTION_ALLOWLIST: Allowlist<McpTransactionRow> = {
@@ -41,6 +46,10 @@ export const TRANSACTION_ALLOWLIST: Allowlist<McpTransactionRow> = {
   isRefund: true,
   spendingOverride: true,
   overrideNote: true,
+  originalCurrency: true,
+  originalAmount: { map: (v) => (v == null ? null : Number(v)) },
+  fxRate: { map: (v) => (v == null ? null : Number(v)) },
+  fxRateDate: true,
   isPersonalTransfer: { map: (_v, row) => isPersonalTransfer(row) },
   rawTitle: { sensitive: "omit" },
   rawText: { sensitive: "omit" },

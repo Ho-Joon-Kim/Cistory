@@ -21,8 +21,15 @@ export interface TransactionItem {
   spendingOverride: "include" | "exclude" | null;
   overrideNote: string | null;
   category: ExpenseCategory | null;
-  categorySource: "ai" | "manual" | null;
+  /** "rule": assigned without AI (an overseas ATM withdrawal → travel). */
+  categorySource: "ai" | "manual" | "rule" | null;
   categoryConfidence: number | null;
+  /** Foreign-currency rows: ISO 4217 code and amount; `amount` is the KRW conversion. */
+  originalCurrency: string | null;
+  originalAmount: number | null;
+  /** KRW per unit, quoted on `fxRateDate` (YYYY-MM-DD). */
+  fxRate: number | null;
+  fxRateDate: string | null;
   /** An income deposit from a merchant the user has paid (see refund.ts). */
   isRefund: boolean;
 }

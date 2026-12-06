@@ -43,6 +43,28 @@ export function formatWon(n: number, options: { sign?: boolean } = {}): string {
 }
 
 /**
+ * A foreign-currency amount with its symbol: `¥1,428`, `HK$2,562.50`,
+ * `HK$2,000`, `US$12.30`. Whole amounts drop the decimals; an unknown code is
+ * spelled out (`XYZ 12.50`). Yen is `¥` (the one foreign currency a Korean
+ * reader sees most; ko-KR's own symbol is the clunkier `JP¥`).
+ */
+export function formatForeignAmount(n: number, currency: string): string {
+  const options: Intl.NumberFormatOptions = {
+    style: "currency",
+    currency,
+    currencyDisplay: currency === "JPY" ? "narrowSymbol" : "symbol",
+  };
+  if (Number.isInteger(n)) options.minimumFractionDigits = 0;
+  try {
+    const text = new Intl.NumberFormat("ko-KR", options).format(Math.abs(n));
+    return `${n < 0 ? MINUS : ""}${text}`;
+  } catch {
+    // Not a well-formed currency code: no symbol to show.
+    return `${n < 0 ? MINUS : ""}${currency} ${Math.abs(n)}`;
+  }
+}
+
+/**
  * Compact money: below 1만 the full value (`9,280원`); from 1만 up one decimal of
  * 만원 (`541.7만원`, `5,234.4만원`). Use the full {@link formatWon} in tooltips.
  */
