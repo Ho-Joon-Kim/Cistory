@@ -1,7 +1,8 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useTheme } from "next-themes";
-import { useEffect, useRef, useState } from "react";
+import { Component, type ReactNode, useEffect, useRef, useState } from "react";
 import { formatCount } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { fitMercator, type MercatorFrame, mercatorSpans, staticMapUrl } from "../basemap";
@@ -16,6 +17,7 @@ import {
   median,
   toward,
 } from "../sketch-focus";
+import type { LiveMapState, LiveView } from "./TripLiveMap";
 
 export interface SketchLabel {
   key: string;
@@ -98,6 +100,67 @@ function useBasemap(frame: MercatorFrame) {
 
 type Basemap = ReturnType<typeof useBasemap>;
 
+/** Loaded on demand: mapbox-gl stays out of the page's first bundle and SSR. */
+const TripLiveMap = dynamic(() => import("./TripLiveMap").then((m) => m.TripLiveMap), {
+  ssr: false,
+});
+
+/**
+ * A GL map that throws while it is created (a WebGL context the check above
+ * let through but the driver refuses) or a chunk that fails to load falls
+ * back to the plain sketch instead of taking the page down.
+ */
+class LiveMapBoundary extends Component<{ onError: () => void; children: ReactNode }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  componentDidCatch() {
+    this.props.onError();
+  }
+  render() {
+    return this.state.failed ? null : this.props.children;
+  }
+}
+
+function hasWebGL(): boolean {
+  try {
+    const canvas = document.createElement("canvas");
+    return !!(canvas.getContext("webgl2") ?? canvas.getContext("webgl"));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The trip route map's interactive basemap state. "off" without a token or
+ * WebGL (the plain sketch, as before any basemap); otherwise "pending" until
+ * the GL map's style loads ("loaded"), "error" when it never does — then the
+ * sketch falls back to its grid and reference cities. Before mount it reads
+ * "pending" with a token, so SSR and the first client render agree.
+ */
+function useLiveBasemap() {
+  const [mounted, setMounted] = useState(false);
+  const [webgl, setWebgl] = useState(true);
+  useEffect(() => {
+    setWebgl(hasWebGL());
+    setMounted(true);
+  }, []);
+  const [mapState, setMapState] = useState<LiveMapState>("pending");
+  const [view, setView] = useState<LiveView | null>(null);
+  let state: BasemapState = mapState;
+  if (!MAPBOX_TOKEN || !webgl) state = "off";
+  return {
+    state,
+    /** Mount the GL map (it shows nothing until its style has loaded). */
+    mount: mounted && state !== "off" && state !== "error",
+    /** The live camera's projection, once the map has loaded. */
+    view: state === "loaded" ? view : null,
+    setMapState,
+    setView,
+  };
+}
+
 /** The basemap image under a sketch's SVG; faded in once loaded. */
 function BasemapImage({ basemap }: { basemap: Basemap }) {
   const { url, state, onLoad, onError } = basemap;
@@ -134,10 +197,20 @@ function BasemapCredit({ width, height }: { width: number; height: number }) {
         strokeWidth: 3,
       }}
     >
-      <a href="https://www.mapbox.com/about/maps/" target="_blank" rel="noreferrer">
+      <a
+        href="https://www.mapbox.com/about/maps/"
+        target="_blank"
+        rel="noreferrer"
+        style={{ pointerEvents: "auto" }}
+      >
         © Mapbox
       </a>{" "}
-      <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">
+      <a
+        href="https://www.openstreetmap.org/copyright"
+        target="_blank"
+        rel="noreferrer"
+        style={{ pointerEvents: "auto" }}
+      >
         © OpenStreetMap
       </a>
     </text>
@@ -148,6 +221,49 @@ function BasemapCredit({ width, height }: { width: number; height: number }) {
 function creditRect(width: number, height: number): Rect {
   const w = textWidth("© Mapbox © OpenStreetMap", CREDIT_PX);
   return { x: width - 8 - w, y: height - 18, w, h: 14 };
+}
+
+/** The Mapbox wordmark a GL map sets in its bottom-left corner. */
+function logoRect(height: number): Rect {
+  return { x: 0, y: height - 30, w: 96, h: 30 };
+}
+
+/**
+ * The zoom/reset controls a live map sets top right (TripLiveMap: two 32 px
+ * buttons, a gap, one more, 12 px in).
+ */
+export function controlsRect(width: number): Rect {
+  return { x: width - 46, y: 10, w: 36, h: 110 };
+}
+
+/**
+ * Move an edge cue that landed under the map's controls along its edge, just
+ * past them: down a side edge (up when there's no room below), left along the
+ * top. Its heading stays.
+ */
+export function clearOfControls(
+  cue: EdgeCue,
+  controls: Rect | null,
+  width: number,
+  height: number
+): EdgeCue {
+  const pad = 8;
+  if (
+    !controls ||
+    !inRect(cue, {
+      x: controls.x - pad,
+      y: controls.y - pad,
+      w: controls.w + pad * 2,
+      h: controls.h + pad * 2,
+    })
+  )
+    return cue;
+  const side = cue.x <= 20 || cue.x >= width - 20;
+  if (side) {
+    const below = controls.y + controls.h + pad + 6;
+    return { ...cue, y: below <= height - 14 ? below : Math.max(14, controls.y - pad - 6) };
+  }
+  return { ...cue, x: Math.max(14, controls.x - pad - 6) };
 }
 
 /** SVG path through the points; a hop listed in `skip` (i → i + 1) is left as a gap. */
@@ -538,7 +654,8 @@ function legCues(
   skips: ReadonlyMap<string, ReadonlySet<number>>,
   distant: (end: Point) => boolean,
   textOf: (role: "out" | "back", end: Point) => string | null,
-  place: (cue: EdgeCue, w: number) => Rect | null
+  place: (cue: EdgeCue, w: number) => Rect | null,
+  controls: Rect | null = null
 ): LegCue[] {
   const cues: LegCue[] = [];
   const cueOf = (day: RouteDay & { role: "out" | "back" }, end: Point) => {
@@ -555,8 +672,9 @@ function legCues(
   for (const day of days) {
     if (day.role === "middle") continue;
     const end = day.role === "out" ? day.points[0] : day.points[day.points.length - 1];
-    const cue = cueOf({ ...day, role: day.role }, end);
-    if (!cue) continue;
+    const raw = cueOf({ ...day, role: day.role }, end);
+    if (!raw) continue;
+    const cue = clearOfControls(raw, controls, width, height);
     const value = textOf(day.role, end);
     const spot = place(cue, value ? textWidth(value, 11) : 0);
     const text = value && spot ? { value, x: spot.x, y: spot.y + 11 } : null;
@@ -631,63 +749,57 @@ const STROKE: Record<RouteDay["role"], { color: string; width: number; dash?: st
   middle: { color: "var(--health)", width: 2 },
 };
 
-/**
- * The trip route drawn as a quiet SVG sketch (no tiles): the way out solid in
- * the place color, the way back dashed, days in between in the health color,
- * key stays labelled, and the hero day's walk called out.
- *
- * With `focus` (see sketchFocus) the projection fits those points instead of
- * the whole route: long ways out and back run off the frame and end in an edge
- * arrow naming where they come from or go to, and off-frame labels drop out.
- */
-export function TripRouteSketch({
-  days,
-  labels,
-  references = [],
-  highlight,
-  focus = null,
-  activeDay = null,
-  minHeight = 360,
-  maxHeight = 680,
-  ariaLabel,
-}: {
+export interface RouteLayoutInput {
   days: RouteDay[];
   labels: SketchLabel[];
-  references?: readonly SketchReference[];
-  highlight?: SketchHighlight | null;
-  /** Points to fit instead of the whole route (the destination of a long-haul trip). */
-  focus?: readonly Point[] | null;
-  /** A day to bring forward (the itinerary day in view); the others fade back. */
-  activeDay?: string | null;
-  minHeight?: number;
-  maxHeight?: number;
-  ariaLabel: string;
-}) {
-  const { ref, width } = useWidth<HTMLDivElement>(506);
-  const all: Point[] = [...days.flatMap((d) => d.points), ...labels];
-  const focused = (focus?.length ?? 0) >= 2;
-  const fit = focused ? [...(focus ?? [])] : all;
-  const height = sketchHeight(fit, width, minHeight, maxHeight);
-  const frame = fitMercator(fit.length > 0 ? fit : [{ lat: 0, lon: 0 }], width, height, 40);
-  const basemap = useBasemap(frame);
-  if (all.length < 2) {
-    return (
-      <div className="grid h-60 place-items-center rounded-[14px] bg-sunken text-[13px] text-ink-3 shadow-[inset_0_0_0_1px_var(--line)]">
-        표시할 경로가 없어요
-      </div>
-    );
-  }
-  const project = frame.project;
-  // With a basemap on (or coming) the map names the places; the faint
-  // reference cities are only the fallback's geography.
-  const showRefs = basemap.state === "off" || basemap.state === "error";
-  const showGrid = basemap.state !== "loaded";
-  // The attribution's corner is kept clear while the map is coming too, so
-  // the labels don't shift when it lands.
-  const reserveCredit = basemap.state === "pending" || basemap.state === "loaded";
-  // A flight that passes over a focused frame is left undrawn (see passOvers).
+  references: readonly SketchReference[];
+  highlight: SketchHighlight | null;
+  /** The points the initial frame fits (the focus, else the whole route). */
+  fit: readonly Point[];
+  /** The frame fits a focus rather than the whole route. */
+  focused: boolean;
+  /** Screen position of a point: the static fit's, or a live map's camera. */
+  project: (p: Point) => { x: number; y: number };
+  width: number;
+  height: number;
+  /** The fallback's geography: faint reference cities (no basemap names places). */
+  showRefs: boolean;
+  /** Keep the attribution line's corner clear. */
+  reserveCredit: boolean;
+  /** Keep a live map's wordmark and controls clear. */
+  reserveMapChrome: boolean;
+  /**
+   * The view may cut the route: drop off-view labels and the callout, leave a
+   * flight over the view undrawn and cue the legs that run off it. True for a
+   * focused frame and for a live map moved off its initial whole-trip frame.
+   */
+  clip: boolean;
+}
+
+/**
+ * Where everything in a route sketch goes for one view (a frame size and a
+ * projection): the drawn paths' gaps, markers and their names, the callout,
+ * edge cues and reference cities, each placed off the route lines and off
+ * one another. Pure, so a live map can lay it out again on every move.
+ */
+export function layoutRouteSketch({
+  days,
+  labels,
+  references,
+  highlight,
+  fit,
+  focused,
+  project,
+  width,
+  height,
+  showRefs,
+  reserveCredit,
+  reserveMapChrome,
+  clip,
+}: RouteLayoutInput) {
+  // A flight that passes over a cut view is left undrawn (see passOvers).
   const skips = new Map(
-    focused ? days.map((d) => [d.day, passOvers(d.points, project, width, height)]) : []
+    clip ? days.map((d) => [d.day, passOvers(d.points, project, width, height)]) : []
   );
   // Route polylines in screen space: labels are placed off them, not just off
   // each other, so no route line strikes through a name.
@@ -700,23 +812,24 @@ export function TripRouteSketch({
     lat: (Math.min(...fit.map((p) => p.lat)) + Math.max(...fit.map((p) => p.lat))) / 2,
     lon: (Math.min(...fit.map((p) => p.lon)) + Math.max(...fit.map((p) => p.lon))) / 2,
   };
-  const showDistricts = extentKm(fit) < DISTRICT_MAX_FRAME_KM;
+  const showDistricts = extentKm([...fit]) < DISTRICT_MAX_FRAME_KM;
   const placed: Rect[] = [];
   const hitsLabel = (r: Rect, own?: Rect) => placed.some((p) => p !== own && overlaps(p, r, 3));
   const routeHits = (r: Rect) => segments.reduce((n, sg) => n + (crosses(sg, r) ? 1 : 0), 0);
 
-  const markers = placeMarkers(labels, project, focused ? { width, height } : null);
+  const markers = placeMarkers(labels, project, clip ? { width, height } : null);
   // Marker discs and the highlight callout are obstacles for every label.
   const discs = markers.map((m) => discRect(m.x, m.y));
   placed.push(...discs);
   if (reserveCredit) placed.push(creditRect(width, height));
+  const controls = reserveMapChrome ? controlsRect(width) : null;
+  if (controls) placed.push(logoRect(height), controls);
 
   // The hero walk's callout, placed before the edge cues so their names keep
-  // clear of it; a focused frame that cut the walk off drops it.
+  // clear of it; a view that cut the walk off drops it.
   const hlAt = highlight ? project(highlight) : null;
   const hl =
-    hlAt &&
-    (!focused || (hlAt.x >= 8 && hlAt.x <= width - 8 && hlAt.y >= 8 && hlAt.y <= height - 8))
+    hlAt && (!clip || (hlAt.x >= 8 && hlAt.x <= width - 8 && hlAt.y >= 8 && hlAt.y <= height - 8))
       ? hlAt
       : null;
   const callout = hl && highlight ? placeCallout(hl, highlight, width, height) : null;
@@ -771,9 +884,9 @@ export function TripRouteSketch({
   const hub = overseas ? primaryReference(references, fit) : null;
   const hubRefs = hub && showRefs ? placeRefs([hub], [0, 14, 28]) : [];
 
-  // Clipped ways out and back: an arrow where they cross the frame and the
+  // Clipped ways out and back: an arrow where they cross the view and the
   // place they come from or go to, set inward from it, clear of the other cue.
-  const cues = focused
+  const cues = clip
     ? legCues(
         days,
         project,
@@ -798,7 +911,8 @@ export function TripRouteSketch({
           );
           if (spot) placed.push(spot);
           return spot;
-        }
+        },
+        controls
       )
     : [];
 
@@ -835,6 +949,84 @@ export function TripRouteSketch({
   const drawn = new Set(markerText.map((m) => m.label.key));
 
   const refs = showRefs ? [...hubRefs, ...placeRefs(references.filter((r) => r !== hub))] : [];
+  return { skips, markers, markerText, drawn, hl, callout, cues, refs };
+}
+
+/**
+ * The trip route drawn as a quiet SVG sketch: the way out solid in the place
+ * color, the way back dashed, days in between in the health color, key stays
+ * labelled, and the hero day's walk called out.
+ *
+ * With `focus` (see sketchFocus) the projection fits those points instead of
+ * the whole route: long ways out and back run off the frame and end in an edge
+ * arrow naming where they come from or go to, and off-frame labels drop out.
+ *
+ * With a Mapbox token the sketch lies over an interactive GL map opened on
+ * exactly that frame (TripLiveMap): zooming and panning it re-lays the sketch
+ * through the live camera's projection, so the routes stay on the streets and
+ * a flight leg cut by the view still ends in an edge cue. Without a token or
+ * WebGL, or when the map fails, it is the plain grid sketch.
+ */
+export function TripRouteSketch({
+  days,
+  labels,
+  references = [],
+  highlight,
+  focus = null,
+  activeDay = null,
+  minHeight = 360,
+  maxHeight = 680,
+  ariaLabel,
+}: {
+  days: RouteDay[];
+  labels: SketchLabel[];
+  references?: readonly SketchReference[];
+  highlight?: SketchHighlight | null;
+  /** Points to fit instead of the whole route (the destination of a long-haul trip). */
+  focus?: readonly Point[] | null;
+  /** A day to bring forward (the itinerary day in view); the others fade back. */
+  activeDay?: string | null;
+  minHeight?: number;
+  maxHeight?: number;
+  ariaLabel: string;
+}) {
+  const { ref, width } = useWidth<HTMLDivElement>(506);
+  const all: Point[] = [...days.flatMap((d) => d.points), ...labels];
+  const focused = (focus?.length ?? 0) >= 2;
+  const fit = focused ? [...(focus ?? [])] : all;
+  const height = sketchHeight(fit, width, minHeight, Math.max(minHeight, maxHeight));
+  const frame = fitMercator(fit.length > 0 ? fit : [{ lat: 0, lon: 0 }], width, height, 40);
+  const basemap = useLiveBasemap();
+  if (all.length < 2) {
+    return (
+      <div className="grid h-60 place-items-center rounded-[14px] bg-sunken text-[13px] text-ink-3 shadow-[inset_0_0_0_1px_var(--line)]">
+        표시할 경로가 없어요
+      </div>
+    );
+  }
+  const live = basemap.view;
+  // With a basemap on (or coming) the map names the places; the faint
+  // reference cities are only the fallback's geography.
+  const showRefs = basemap.state === "off" || basemap.state === "error";
+  const showGrid = basemap.state !== "loaded";
+  const { skips, markers, markerText, drawn, hl, callout, cues, refs } = layoutRouteSketch({
+    days,
+    labels,
+    references,
+    highlight: highlight ?? null,
+    fit,
+    focused,
+    project: live?.project ?? frame.project,
+    width,
+    height,
+    showRefs,
+    // The attribution's corner is kept clear while the map is coming too, so
+    // the labels don't shift when it lands.
+    reserveCredit: basemap.state === "pending" || basemap.state === "loaded",
+    reserveMapChrome: basemap.state === "pending" || basemap.state === "loaded",
+    clip: focused || (live?.moved ?? false),
+  });
+  const project = live?.project ?? frame.project;
 
   return (
     <div
@@ -842,7 +1034,17 @@ export function TripRouteSketch({
       data-basemap={basemap.state}
       className="relative w-full min-w-0 overflow-hidden rounded-[14px] bg-sunken"
     >
-      <BasemapImage basemap={basemap} />
+      {basemap.mount ? (
+        <LiveMapBoundary onError={() => basemap.setMapState("error")}>
+          <TripLiveMap
+            frame={frame}
+            opacity={BASEMAP_OPACITY}
+            onState={basemap.setMapState}
+            onView={basemap.setView}
+          />
+        </LiveMapBoundary>
+      ) : null}
+      {/* Gestures pass through the drawing to the map under it. */}
       <svg
         width={width}
         height={height}
@@ -850,7 +1052,7 @@ export function TripRouteSketch({
         viewBox={`0 0 ${width} ${height}`}
         role="img"
         aria-label={ariaLabel}
-        className="relative block rounded-[14px] shadow-[inset_0_0_0_1px_var(--line)]"
+        className="pointer-events-none relative block rounded-[14px] shadow-[inset_0_0_0_1px_var(--line)]"
       >
         {showGrid
           ? [0.25, 0.5, 0.75].map((f) => (
