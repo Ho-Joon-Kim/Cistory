@@ -109,6 +109,11 @@ test("an overseas trip frames the destination, names it, and keeps a long itiner
   });
   expect(slashes).toEqual([]);
 
+  // The browser server has no Mapbox token: the sketch draws without a
+  // basemap (and asks Mapbox for nothing), exactly as before one existed.
+  await expect(sketch.locator("xpath=..")).toHaveAttribute("data-basemap", "off");
+  await expect(page.locator('img[src*="api.mapbox.com"]')).toHaveCount(0);
+
   // Japanese reference cities give the bare lines a place, and the clipped
   // flights say where they lead and how far.
   await expect(sketch.locator("g[data-ref]")).not.toHaveCount(0);

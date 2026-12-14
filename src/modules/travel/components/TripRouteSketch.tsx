@@ -1,8 +1,10 @@
 "use client";
 
+import { useTheme } from "next-themes";
 import { useEffect, useRef, useState } from "react";
 import { formatCount } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { fitMercator, type MercatorFrame, mercatorSpans, staticMapUrl } from "../basemap";
 import type { RouteDay } from "../detail-model";
 import { DISTRICT_MAX_FRAME_KM, type ReferenceCity } from "../reference-cities";
 import {
@@ -39,35 +41,113 @@ interface Point {
   lon: number;
 }
 
-/** Equirectangular fit of lat/lon into a box (longitudes shrunk by cos(lat)). */
+/** Web Mercator fit of lat/lon into a box (the projection the basemap is drawn in). */
 export function fitProjection(points: Point[], width: number, height: number, pad: number) {
-  const lats = points.map((p) => p.lat);
-  const lons = points.map((p) => p.lon);
-  const minLat = Math.min(...lats);
-  const maxLat = Math.max(...lats);
-  const minLon = Math.min(...lons);
-  const maxLon = Math.max(...lons);
-  const k = Math.cos((((minLat + maxLat) / 2) * Math.PI) / 180);
-  const spanX = Math.max((maxLon - minLon) * k, 1e-6);
-  const spanY = Math.max(maxLat - minLat, 1e-6);
-  const scale = Math.min((width - pad * 2) / spanX, (height - pad * 2) / spanY);
-  const offX = (width - spanX * scale) / 2;
-  const offY = (height - spanY * scale) / 2;
-  return (p: Point) => ({
-    x: offX + (p.lon - minLon) * k * scale,
-    y: offY + (maxLat - p.lat) * scale,
-  });
+  return fitMercator(points, width, height, pad).project;
 }
 
 /** Height a sketch wants for its data at a given width (portrait routes get taller). */
 export function sketchHeight(points: Point[], width: number, min: number, max: number): number {
   if (points.length < 2) return min;
-  const lats = points.map((p) => p.lat);
-  const lons = points.map((p) => p.lon);
-  const k = Math.cos((((Math.min(...lats) + Math.max(...lats)) / 2) * Math.PI) / 180);
-  const spanX = Math.max((Math.max(...lons) - Math.min(...lons)) * k, 1e-6);
-  const spanY = Math.max(Math.max(...lats) - Math.min(...lats), 1e-6);
-  return Math.round(Math.min(max, Math.max(min, (width * spanY) / spanX)));
+  const span = mercatorSpans(points);
+  return Math.round(Math.min(max, Math.max(min, (width * span.y) / span.x)));
+}
+
+const MAPBOX_TOKEN = process.env.NEXT_PUBLIC_MAPBOX_TOKEN || "";
+/** Basemap opacity over the sunken frame: quiet enough that the routes lead. */
+const BASEMAP_OPACITY = 0.72;
+/** Attribution line set in the frame (the image itself carries none). */
+const CREDIT_PX = 10;
+
+type BasemapState = "off" | "pending" | "loaded" | "error";
+
+/**
+ * The Mapbox Static Images basemap for a frame. "off" without a token (the
+ * plain sketch, as before); otherwise "pending" until the image for the
+ * current frame and theme loads, "error" if it fails — then the sketch falls
+ * back to its grid and reference cities. The request waits for the frame to
+ * settle (a window resize changes the width every frame) and for the theme,
+ * which is only known after mount.
+ */
+function useBasemap(frame: MercatorFrame) {
+  const { resolvedTheme } = useTheme();
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
+  const wanted =
+    mounted && resolvedTheme
+      ? staticMapUrl(frame, resolvedTheme === "dark" ? "dark" : "light", MAPBOX_TOKEN)
+      : null;
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (wanted === null) return;
+    const timer = setTimeout(() => setUrl(wanted), 200);
+    return () => clearTimeout(timer);
+  }, [wanted]);
+  const [settled, setSettled] = useState<{ url: string; ok: boolean } | null>(null);
+  const current = url !== null && url === wanted ? url : null;
+  let state: BasemapState = "pending";
+  if (!MAPBOX_TOKEN) state = "off";
+  else if (current && settled?.url === current) state = settled.ok ? "loaded" : "error";
+  return {
+    state,
+    url: current,
+    onLoad: (u: string) => setSettled({ url: u, ok: true }),
+    onError: (u: string) => setSettled({ url: u, ok: false }),
+  };
+}
+
+type Basemap = ReturnType<typeof useBasemap>;
+
+/** The basemap image under a sketch's SVG; faded in once loaded. */
+function BasemapImage({ basemap }: { basemap: Basemap }) {
+  const { url, state, onLoad, onError } = basemap;
+  if (!url) return null;
+  return (
+    // biome-ignore lint/performance/noImgElement: a remote static map, not a Next-optimised asset
+    <img
+      key={url}
+      src={url}
+      alt=""
+      aria-hidden="true"
+      draggable={false}
+      onLoad={() => onLoad(url)}
+      onError={() => onError(url)}
+      className="pointer-events-none absolute inset-0 h-full w-full select-none transition-opacity duration-500 ease-out motion-reduce:transition-none"
+      style={{ opacity: state === "loaded" ? BASEMAP_OPACITY : 0 }}
+    />
+  );
+}
+
+/** Mapbox requires attribution; the image has it turned off, so the frame sets it. */
+function BasemapCredit({ width, height }: { width: number; height: number }) {
+  return (
+    <text
+      x={width - 8}
+      y={height - 7}
+      textAnchor="end"
+      data-basemap-credit=""
+      className="fill-ink-3"
+      style={{
+        fontSize: CREDIT_PX,
+        paintOrder: "stroke",
+        stroke: "var(--sunken)",
+        strokeWidth: 3,
+      }}
+    >
+      <a href="https://www.mapbox.com/about/maps/" target="_blank" rel="noreferrer">
+        © Mapbox
+      </a>{" "}
+      <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">
+        © OpenStreetMap
+      </a>
+    </text>
+  );
+}
+
+/** The rect the attribution line takes, kept clear of labels. */
+function creditRect(width: number, height: number): Rect {
+  const w = textWidth("© Mapbox © OpenStreetMap", CREDIT_PX);
+  return { x: width - 8 - w, y: height - 18, w, h: 14 };
 }
 
 /** SVG path through the points; a hop listed in `skip` (i → i + 1) is left as a gap. */
@@ -585,6 +665,11 @@ export function TripRouteSketch({
 }) {
   const { ref, width } = useWidth<HTMLDivElement>(506);
   const all: Point[] = [...days.flatMap((d) => d.points), ...labels];
+  const focused = (focus?.length ?? 0) >= 2;
+  const fit = focused ? [...(focus ?? [])] : all;
+  const height = sketchHeight(fit, width, minHeight, maxHeight);
+  const frame = fitMercator(fit.length > 0 ? fit : [{ lat: 0, lon: 0 }], width, height, 40);
+  const basemap = useBasemap(frame);
   if (all.length < 2) {
     return (
       <div className="grid h-60 place-items-center rounded-[14px] bg-sunken text-[13px] text-ink-3 shadow-[inset_0_0_0_1px_var(--line)]">
@@ -592,10 +677,14 @@ export function TripRouteSketch({
       </div>
     );
   }
-  const focused = (focus?.length ?? 0) >= 2;
-  const fit = focused ? [...(focus ?? [])] : all;
-  const height = sketchHeight(fit, width, minHeight, maxHeight);
-  const project = fitProjection(fit, width, height, 40);
+  const project = frame.project;
+  // With a basemap on (or coming) the map names the places; the faint
+  // reference cities are only the fallback's geography.
+  const showRefs = basemap.state === "off" || basemap.state === "error";
+  const showGrid = basemap.state !== "loaded";
+  // The attribution's corner is kept clear while the map is coming too, so
+  // the labels don't shift when it lands.
+  const reserveCredit = basemap.state === "pending" || basemap.state === "loaded";
   // A flight that passes over a focused frame is left undrawn (see passOvers).
   const skips = new Map(
     focused ? days.map((d) => [d.day, passOvers(d.points, project, width, height)]) : []
@@ -620,6 +709,7 @@ export function TripRouteSketch({
   // Marker discs and the highlight callout are obstacles for every label.
   const discs = markers.map((m) => discRect(m.x, m.y));
   placed.push(...discs);
+  if (reserveCredit) placed.push(creditRect(width, height));
 
   // The hero walk's callout, placed before the edge cues so their names keep
   // clear of it; a focused frame that cut the walk off drops it.
@@ -679,7 +769,7 @@ export function TripRouteSketch({
         distant(d.role === "out" ? d.points[0] : d.points[d.points.length - 1])
     );
   const hub = overseas ? primaryReference(references, fit) : null;
-  const hubRefs = hub ? placeRefs([hub], [0, 14, 28]) : [];
+  const hubRefs = hub && showRefs ? placeRefs([hub], [0, 14, 28]) : [];
 
   // Clipped ways out and back: an arrow where they cross the frame and the
   // place they come from or go to, set inward from it, clear of the other cue.
@@ -744,10 +834,15 @@ export function TripRouteSketch({
   });
   const drawn = new Set(markerText.map((m) => m.label.key));
 
-  const refs = [...hubRefs, ...placeRefs(references.filter((r) => r !== hub))];
+  const refs = showRefs ? [...hubRefs, ...placeRefs(references.filter((r) => r !== hub))] : [];
 
   return (
-    <div ref={ref} className="w-full min-w-0">
+    <div
+      ref={ref}
+      data-basemap={basemap.state}
+      className="relative w-full min-w-0 overflow-hidden rounded-[14px] bg-sunken"
+    >
+      <BasemapImage basemap={basemap} />
       <svg
         width={width}
         height={height}
@@ -755,14 +850,16 @@ export function TripRouteSketch({
         viewBox={`0 0 ${width} ${height}`}
         role="img"
         aria-label={ariaLabel}
-        className="block rounded-[14px] bg-sunken shadow-[inset_0_0_0_1px_var(--line)]"
+        className="relative block rounded-[14px] shadow-[inset_0_0_0_1px_var(--line)]"
       >
-        {[0.25, 0.5, 0.75].map((f) => (
-          <g key={f}>
-            <line x1={0} x2={width} y1={height * f} y2={height * f} stroke="var(--line)" />
-            <line x1={width * f} x2={width * f} y1={0} y2={height} stroke="var(--line)" />
-          </g>
-        ))}
+        {showGrid
+          ? [0.25, 0.5, 0.75].map((f) => (
+              <g key={f}>
+                <line x1={0} x2={width} y1={height * f} y2={height * f} stroke="var(--line)" />
+                <line x1={width * f} x2={width * f} y1={0} y2={height} stroke="var(--line)" />
+              </g>
+            ))
+          : null}
         {days.map((day) => {
           const s = STROKE[day.role];
           const dim = activeDay !== null && day.day !== activeDay;
@@ -911,6 +1008,7 @@ export function TripRouteSketch({
             {label.text}
           </text>
         ))}
+        {basemap.state === "loaded" ? <BasemapCredit width={width} height={height} /> : null}
       </svg>
     </div>
   );
@@ -931,43 +1029,53 @@ export function WalkSketch({
   height?: number;
 }) {
   const all = [...points, ...stops];
+  const frame = fitMercator(all.length > 0 ? all : [{ lat: 0, lon: 0 }], width, height, 18);
+  const basemap = useBasemap(frame);
   if (all.length < 2) return null;
-  const project = fitProjection(all, width, height, 18);
+  const project = frame.project;
   return (
-    <svg
-      width={width}
-      height={height}
-      viewBox={`0 0 ${width} ${height}`}
-      role="img"
-      aria-label={ariaLabel}
-      className="block rounded-xl bg-sunken shadow-[inset_0_0_0_1px_var(--line)]"
+    <div
+      data-basemap={basemap.state}
+      className="relative shrink-0 overflow-hidden rounded-xl bg-sunken"
+      style={{ width, height }}
     >
-      {points.length >= 2 ? (
-        <path
-          d={pathOf(points, project)}
-          fill="none"
-          stroke="var(--health)"
-          strokeWidth={2}
-          strokeLinejoin="round"
-          strokeLinecap="round"
-          opacity={0.9}
-        />
-      ) : null}
-      {stops.map((stop, i) => {
-        const { x, y } = project(stop);
-        return (
-          <circle
-            // biome-ignore lint/suspicious/noArrayIndexKey: stops are positional
-            key={i}
-            cx={x}
-            cy={y}
-            r={3}
-            fill="var(--surface)"
+      <BasemapImage basemap={basemap} />
+      <svg
+        width={width}
+        height={height}
+        viewBox={`0 0 ${width} ${height}`}
+        role="img"
+        aria-label={ariaLabel}
+        className="relative block rounded-xl shadow-[inset_0_0_0_1px_var(--line)]"
+      >
+        {points.length >= 2 ? (
+          <path
+            d={pathOf(points, project)}
+            fill="none"
             stroke="var(--health)"
-            strokeWidth={1.5}
+            strokeWidth={2}
+            strokeLinejoin="round"
+            strokeLinecap="round"
+            opacity={0.9}
           />
-        );
-      })}
-    </svg>
+        ) : null}
+        {stops.map((stop, i) => {
+          const { x, y } = project(stop);
+          return (
+            <circle
+              // biome-ignore lint/suspicious/noArrayIndexKey: stops are positional
+              key={i}
+              cx={x}
+              cy={y}
+              r={3}
+              fill="var(--surface)"
+              stroke="var(--health)"
+              strokeWidth={1.5}
+            />
+          );
+        })}
+        {basemap.state === "loaded" ? <BasemapCredit width={width} height={height} /> : null}
+      </svg>
+    </div>
   );
 }
