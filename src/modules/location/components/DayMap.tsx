@@ -2,12 +2,19 @@
 
 import type { FeatureCollection, Point } from "geojson";
 import { Pause, Play, X } from "lucide-react";
-import type { GeoJSONSource, Map as MapboxMap } from "mapbox-gl";
+import type { GeoJSONSource } from "mapbox-gl";
 import { useTheme } from "next-themes";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { LayerProps, MapRef } from "react-map-gl/mapbox";
 import { Layer, default as MapGL, Marker, ScaleControl, Source } from "react-map-gl/mapbox";
 import { useEvidence } from "@/components/ds";
+import {
+  calmStyle,
+  MAP_LOCALE,
+  mapStyleFor,
+  readPalette,
+  usePalette,
+} from "@/components/map/calm-style";
 import { SubwayLayer } from "@/components/map/SubwayLayer";
 import { formatTime } from "@/lib/format";
 import { MAPBOX_PRIVACY_OPTIONS } from "@/lib/mapbox-options";
@@ -19,9 +26,6 @@ import { markerA11yRef } from "./marker-a11y";
 import "mapbox-gl/dist/mapbox-gl.css";
 
 const MAPBOX_TOKEN = process.env.NEXT_PUBLIC_MAPBOX_TOKEN || "";
-const LIGHT_STYLE = "mapbox://styles/mapbox/light-v11";
-const DARK_STYLE = "mapbox://styles/mapbox/dark-v11";
-const MAP_LOCALE = { "Map.Title": "지도" };
 /** The ring button below names itself; the Mapbox wrapper stays out of the a11y tree. */
 const unlabelledMarker = markerA11yRef(null);
 
@@ -51,71 +55,6 @@ export interface MapRide {
   endIso: string;
   /** `전기자전거 · 집 → 회사` (replay label). */
   label: string;
-}
-
-interface Palette {
-  place: string;
-  brand: string;
-  sunken: string;
-  surface: string;
-  ink: string;
-  ink3: string;
-}
-
-function readPalette(): Palette {
-  const css = getComputedStyle(document.documentElement);
-  const v = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback;
-  return {
-    place: v("--place", "#B4521A"),
-    brand: v("--brand", "#0E6B47"),
-    sunken: v("--sunken", "#F3F4F2"),
-    surface: v("--surface", "#FFFFFF"),
-    ink: v("--ink", "#141714"),
-    ink3: v("--ink3", "#5E6661"),
-  };
-}
-
-/**
- * Calms the Mapbox base style to the page: the land takes the sunken token;
- * POI, road and transit labels go; place names switch to Korean and fade a
- * step. Subway lines and stations come back quietly through the muted
- * SubwayLayer.
- */
-function calmStyle(map: MapboxMap, palette: Palette) {
-  const style = map.getStyle();
-  for (const layer of style?.layers ?? []) {
-    // Our own overlays (routes, replay, muted subway) are styled where they're declared.
-    if (/^(day-|subway-)/.test(layer.id)) continue;
-    try {
-      if (layer.type === "background") {
-        map.setPaintProperty(layer.id, "background-color", palette.sunken);
-      } else if (layer.type === "symbol") {
-        if (
-          /poi|road|path|shield|airport|natural-point|water-point|ferry|transit|building|golf/.test(
-            layer.id
-          )
-        ) {
-          map.setLayoutProperty(layer.id, "visibility", "none");
-        } else {
-          // Place names in Korean where the tiles carry them.
-          map.setLayoutProperty(layer.id, "text-field", [
-            "coalesce",
-            ["get", "name_ko"],
-            ["get", "name"],
-          ]);
-          if (!/settlement-major|country|state/.test(layer.id)) {
-            map.setPaintProperty(layer.id, "text-opacity", 0.7);
-          }
-        }
-      } else if (layer.type === "fill" && /landuse|park|national-park|landcover/.test(layer.id)) {
-        map.setPaintProperty(layer.id, "fill-opacity", 0.35);
-      } else if (layer.type === "fill" && /building/.test(layer.id)) {
-        map.setPaintProperty(layer.id, "fill-opacity", 0.4);
-      }
-    } catch {
-      // A layer without the property — leave it as the style ships it.
-    }
-  }
 }
 
 function rideCoords(locations: LocationData[], ride: MapRide): [number, number][] {
@@ -187,30 +126,10 @@ export function DayMap({
   const { resolvedTheme } = useTheme();
   const mapRef = useRef<MapRef>(null);
   const [loaded, setLoaded] = useState(false);
-  const [palette, setPalette] = useState<Palette | null>(null);
   const { stateOf, isActive } = useEvidence();
 
-  // The palette is read from the CSS tokens, and those only change once the theme
-  // class lands on <html> — which next-themes applies in ITS effect, after this
-  // component's effects have run. Reading on `resolvedTheme` alone therefore kept
-  // the previous theme's colors after a runtime toggle (light routes and halos on
-  // the dark basemap), so re-read whenever <html>'s theme attributes change.
-  useEffect(() => {
-    if (!resolvedTheme) return;
-    const sync = () =>
-      setPalette((prev) => {
-        const next = readPalette();
-        return prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
-      });
-    sync();
-    if (typeof MutationObserver === "undefined") return;
-    const observer = new MutationObserver(sync);
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["class", "data-theme", "style"],
-    });
-    return () => observer.disconnect();
-  }, [resolvedTheme]);
+  // Tokens re-read once the theme class lands (see usePalette).
+  const palette = usePalette(resolvedTheme);
 
   // Calm every style the map loads (the theme swaps light ↔ dark styles).
   useEffect(() => {
@@ -505,7 +424,7 @@ export function DayMap({
     } as NonNullable<Extract<LayerProps, { type: "line" }>["paint"]>;
   }, [palette, replayOn]);
 
-  const mapStyle = resolvedTheme === "dark" ? DARK_STYLE : LIGHT_STYLE;
+  const mapStyle = mapStyleFor(resolvedTheme);
 
   if (!MAPBOX_TOKEN || !resolvedTheme) {
     return (
