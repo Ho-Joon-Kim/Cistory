@@ -76,7 +76,7 @@ describe("installed Better Auth against the 1.6 PostgreSQL schema", () => {
   });
 
   it("needs no new core columns or tables, including account.issuer", async () => {
-    const plan = await getMigrations(auth.options);
+    const plan = await planIgnoringConcurrentSchemaDrops();
     expect(plan.toBeCreated).toEqual([]);
     expect(plan.toBeAdded).toEqual([]);
     expect(plan.unsafeChanges).toEqual([]);
@@ -87,6 +87,26 @@ describe("installed Better Auth against the 1.6 PostgreSQL schema", () => {
     expect(columns.rows.map((row) => row.column_name)).not.toContain("issuer");
     // Optional performance indexes may be proposed; no migration is executed.
   });
+
+  /**
+   * getMigrations introspects every schema in the database (kysely's
+   * PostgresIntrospector has no schema filter), and the other integration
+   * files create and DROP their own private schemas in parallel. A schema
+   * dropped between kysely's catalog scan and its per-table lookups fails with
+   * invalid_schema_name / undefined_table, which says nothing about this
+   * test's own namespace, so only those two codes are retried.
+   */
+  async function planIgnoringConcurrentSchemaDrops() {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await getMigrations(auth.options);
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        if (attempt >= 5 || (code !== "3F000" && code !== "42P01")) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
+      }
+    }
+  }
 
   async function seedUser() {
     const id = randomUUID();
