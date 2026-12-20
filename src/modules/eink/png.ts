@@ -3,7 +3,7 @@
 import { existsSync } from "node:fs";
 import puppeteer from "puppeteer-core";
 import sharp from "sharp";
-import { einkViewport, type Orientation } from "./html";
+import { EINK_VIEWPORT } from "./html";
 
 export const GRAY_LEVELS = 16;
 export const CACHE_TTL_MS = 5 * 60 * 1000;
@@ -38,7 +38,7 @@ export async function toSixteenGray(image: Buffer): Promise<Buffer> {
     .toBuffer();
 }
 
-export async function renderHtmlToPng(html: string, orientation: Orientation): Promise<Buffer> {
+export async function renderHtmlToPng(html: string): Promise<Buffer> {
   const browser = await puppeteer.launch({
     executablePath: chromiumPath(),
     headless: true,
@@ -51,7 +51,7 @@ export async function renderHtmlToPng(html: string, orientation: Orientation): P
   });
   try {
     const page = await browser.newPage();
-    await page.setViewport({ ...einkViewport(orientation), deviceScaleFactor: 1 });
+    await page.setViewport({ ...EINK_VIEWPORT, deviceScaleFactor: 1 });
     await page.setContent(html, { waitUntil: "load" });
     await page.evaluate(() => document.fonts.ready);
     const shot = await page.screenshot({ type: "png" });

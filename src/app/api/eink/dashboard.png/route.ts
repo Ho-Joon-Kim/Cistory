@@ -1,9 +1,9 @@
 /**
- * GET /api/eink/dashboard.png?token={key}[&orientation=landscape|portrait][&refresh=1]
+ * GET /api/eink/dashboard.png?token={key}[&layout=month|week][&refresh=1]
  *
  * The e-ink panel (reTerminal E1003, 1404×1872, 16 gray levels) only downloads
  * an image; the screen is composed here: dashboard HTML → headless Chromium →
- * 16-level grayscale PNG. Landscape (1872×1404) is the default. The image is
+ * 16-level grayscale PNG. Always landscape (1872×1404); layout=month (default) or week. The image is
  * cached in memory for 5 minutes (`X-Cache: HIT|MISS`); `refresh=1` re-renders.
  * Missing/wrong token → 401.
  */
@@ -12,7 +12,7 @@ import { type NextRequest, NextResponse } from "next/server";
 import { enforceRateLimit, verifyApiKey } from "@/lib/api-auth";
 import { logger } from "@/lib/logger";
 import { loadDashboardData } from "@/modules/eink/data";
-import { type Orientation, renderDashboardHtml } from "@/modules/eink/html";
+import { type Layout, renderDashboardHtml } from "@/modules/eink/html";
 import { getCachedPng, renderHtmlToPng } from "@/modules/eink/png";
 
 export const runtime = "nodejs";
@@ -33,14 +33,13 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "유효하지 않은 토큰이에요." }, { status: 401 });
   }
 
-  const orientation: Orientation =
-    params.get("orientation") === "portrait" ? "portrait" : "landscape";
+  const layout: Layout = params.get("layout") === "week" ? "week" : "month";
   try {
     const { png, hit, age } = await getCachedPng(
-      `${authed.id}:${orientation}`,
+      `${authed.id}:${layout}`,
       async () => {
         const data = await loadDashboardData(authed.id);
-        return renderHtmlToPng(renderDashboardHtml(data, orientation), orientation);
+        return renderHtmlToPng(renderDashboardHtml(data, layout));
       },
       { refresh: params.get("refresh") === "1" }
     );

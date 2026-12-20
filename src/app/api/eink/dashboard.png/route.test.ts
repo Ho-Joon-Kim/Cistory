@@ -34,9 +34,7 @@ describe("GET /api/eink/dashboard.png", () => {
   beforeEach(() => {
     clearEinkCache();
     load.mockResolvedValue({});
-    render.mockImplementation(async (_html: string, o: string) =>
-      o === "portrait" ? png(1404, 1872) : png(1872, 1404)
-    );
+    render.mockImplementation(async () => png(1872, 1404));
     verifyApiKey.mockImplementation(async (t: string | null) =>
       t === "ei_ok" ? { id: "u1" } : null
     );
@@ -65,9 +63,10 @@ describe("GET /api/eink/dashboard.png", () => {
     expect(refreshed.headers.get("x-cache")).toBe("MISS");
   });
 
-  it("returns 1404×1872 for orientation=portrait", async () => {
-    const res = await GET(req("?token=ei_ok&orientation=portrait"));
-    const meta = await sharp(Buffer.from(await res.arrayBuffer())).metadata();
-    expect([meta.width, meta.height]).toEqual([1404, 1872]);
+  it("caches month and week layouts separately", async () => {
+    await GET(req("?token=ei_ok"));
+    const week = await GET(req("?token=ei_ok&layout=week"));
+    expect(week.headers.get("x-cache")).toBe("MISS");
+    expect(render).toHaveBeenCalledTimes(2);
   });
 });
