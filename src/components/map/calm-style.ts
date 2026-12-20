@@ -24,7 +24,9 @@ export interface Palette {
   sunken: string;
   surface: string;
   ink: string;
+  ink2: string;
   ink3: string;
+  health: string;
 }
 
 export function readPalette(): Palette {
@@ -36,7 +38,9 @@ export function readPalette(): Palette {
     sunken: v("--sunken", "#F3F4F2"),
     surface: v("--surface", "#FFFFFF"),
     ink: v("--ink", "#141714"),
+    ink2: v("--ink2", "#4F5752"),
     ink3: v("--ink3", "#5E6661"),
+    health: v("--health", "#6446CF"),
   };
 }
 

@@ -113,6 +113,9 @@ test("an overseas trip frames the destination, names it, and keeps a long itiner
   // basemap (and asks Mapbox for nothing), exactly as before one existed.
   await expect(sketch.locator("xpath=..")).toHaveAttribute("data-basemap", "off");
   await expect(page.locator('img[src*="api.mapbox.com"]')).toHaveCount(0);
+  // Without a map the SVG draws the routes itself (a live map draws them as
+  // its own layers), and no zoomed-in route detail is asked for.
+  await expect(sketch).toHaveAttribute("data-route-layer", "svg");
 
   // Japanese reference cities give the bare lines a place, and the clipped
   // flights say where they lead and how far.

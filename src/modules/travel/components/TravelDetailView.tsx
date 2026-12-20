@@ -7,6 +7,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -1307,21 +1308,33 @@ export function TravelDetailView({
 }) {
   const itinerary = buildItinerary(detail);
   const hero = pickHeroDay(detail, itinerary.runs);
-  const routeDays = routeByDay(route.points, detail.trip.startDate, detail.trip.endDate);
-  const labels = mapLabels(detail);
-  const focus = sketchFocus(routeDays, detail.visits, labels);
+  // Memoised: the itinerary's day in view re-renders this on scroll, and the
+  // route map lays itself out again only when its inputs really change.
+  const routeDays = useMemo(
+    () => routeByDay(route.points, detail.trip.startDate, detail.trip.endDate),
+    [route.points, detail.trip.startDate, detail.trip.endDate]
+  );
+  const labels = useMemo(() => mapLabels(detail), [detail]);
+  const focus = useMemo(
+    () => sketchFocus(routeDays, detail.visits, labels),
+    [routeDays, detail.visits, labels]
+  );
   const [dayInView, setDayInView] = useState<string | null>(null);
   const sketchMax = useSketchMaxHeight();
   const run = hero?.run;
   const walkCenter = run ? walkFrame(run.stops, []).center : null;
-  const highlight =
-    run && hero && walkCenter
-      ? {
-          ...walkCenter,
-          title: run.label,
-          sub: `${formatDurationMinutes(run.minutes)} · ${formatCount(hero.steps)}걸음`,
-        }
-      : null;
+  const walkLat = walkCenter?.lat ?? null;
+  const walkLon = walkCenter?.lon ?? null;
+  const highlightTitle = run?.label ?? null;
+  const highlightSub =
+    run && hero ? `${formatDurationMinutes(run.minutes)} · ${formatCount(hero.steps)}걸음` : null;
+  const highlight = useMemo(
+    () =>
+      walkLat !== null && walkLon !== null && highlightTitle !== null && highlightSub !== null
+        ? { lat: walkLat, lon: walkLon, title: highlightTitle, sub: highlightSub }
+        : null,
+    [walkLat, walkLon, highlightTitle, highlightSub]
+  );
   const out = routeDays.find((d) => d.role === "out");
   const back = routeDays.find((d) => d.role === "back");
   const middle = routeDays.filter((d) => d.role === "middle");
@@ -1367,6 +1380,7 @@ export function TravelDetailView({
                 highlight={highlight}
                 focus={focus}
                 activeDay={dayInView}
+                tripId={detail.trip.id}
                 ariaLabel={`여행 경로 지도: ${detail.trip.name}`}
               />
               <figcaption className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-ink-2">

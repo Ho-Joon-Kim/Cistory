@@ -2,13 +2,24 @@
 
 import dynamic from "next/dynamic";
 import { useTheme } from "next-themes";
-import { Component, type ReactNode, useEffect, useRef, useState } from "react";
+import {
+  Component,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { formatCount } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { fitMercator, type MercatorFrame, mercatorSpans, staticMapUrl } from "../basemap";
-import type { RouteDay } from "../detail-model";
+import { kstDay, type RouteDay } from "../detail-model";
 import { greatCircleBetween, greatCirclePoint } from "../great-circle";
 import { DISTRICT_MAX_FRAME_KM, type ReferenceCity } from "../reference-cities";
+import { mergeRouteDetail } from "../route-detail";
+import { markerPoints, routeLines, skippedFlights } from "../route-features";
 import {
   DISTANT_LEG_KM,
   extentKm,
@@ -18,7 +29,8 @@ import {
   median,
   toward,
 } from "../sketch-focus";
-import type { LiveMapState, LiveView } from "./TripLiveMap";
+import { useRouteDetail } from "../use-route-detail";
+import type { LiveMapState, LiveProjector, LiveRoute, LiveView } from "./TripLiveMap";
 
 export interface SketchLabel {
   key: string;
@@ -915,13 +927,18 @@ export interface RouteLayoutInput {
    * drawn whole instead of cut.
    */
   live?: { visible: (p: Point) => boolean; center: Point } | null;
+  /**
+   * Build the SVG path strings (default). A live map draws the route as its
+   * own layers, so it only needs the layout around the lines.
+   */
+  drawPaths?: boolean;
 }
 
 /**
  * Where everything in a route sketch goes for one view (a frame size and a
  * projection): the drawn paths' gaps, markers and their names, the callout,
  * edge cues and reference cities, each placed off the route lines and off
- * one another. Pure, so a live map can lay it out again on every move.
+ * one another. Pure, so a live map can lay it out again whenever a move settles.
  */
 export function layoutRouteSketch({
   days,
@@ -938,6 +955,7 @@ export function layoutRouteSketch({
   reserveMapChrome,
   clip,
   live = null,
+  drawPaths = true,
 }: RouteLayoutInput) {
   const visible = live?.visible ?? (() => true);
   // A flight that passes over a cut view is left undrawn (see passOvers).
@@ -975,15 +993,28 @@ export function layoutRouteSketch({
       if (!show(k) || !show(k + 1)) hidden.add(k);
     }
     tracks.set(day.day, { pts, skip, hidden });
-    paths.set(
-      day.day,
-      pathThrough(pts, (k) => skip.has(k), show)
-    );
+    if (drawPaths)
+      paths.set(
+        day.day,
+        pathThrough(pts, (k) => skip.has(k), show)
+      );
   }
   // Route polylines in screen space: labels are placed off them, not just off
-  // each other, so no route line strikes through a name.
+  // each other, so no route line strikes through a name. Every rect tested
+  // against them lies inside the frame, so a piece wholly outside it (most of
+  // a zoomed-in route) can't cross one and is left out up front.
+  const M = 40;
+  const nearFrame = ([a, b]: Segment) =>
+    Math.max(a.x, b.x) >= -M &&
+    Math.min(a.x, b.x) <= width + M &&
+    Math.max(a.y, b.y) >= -M &&
+    Math.min(a.y, b.y) <= height + M;
   const segments: Segment[] = [...tracks.values()].flatMap(({ pts, skip, hidden }) =>
-    pts.slice(1).flatMap((b, i) => (skip.has(i) || hidden.has(i) ? [] : [[pts[i], b] as Segment]))
+    pts.slice(1).flatMap((b, i) => {
+      if (skip.has(i) || hidden.has(i)) return [];
+      const sg: Segment = [pts[i], b];
+      return nearFrame(sg) ? [sg] : [];
+    })
   );
   const fitCenter = {
     lat: (Math.min(...fit.map((p) => p.lat)) + Math.max(...fit.map((p) => p.lat))) / 2,
@@ -1139,18 +1170,23 @@ export function layoutRouteSketch({
  * arrow naming where they come from or go to, and off-frame labels drop out.
  *
  * With a Mapbox token the sketch lies over an interactive GL map opened on
- * exactly that frame (TripLiveMap): zooming and panning it re-lays the sketch
- * through the live camera's projection, so the routes stay on the streets and
- * a flight leg cut by the view still ends in an edge cue. Without a token or
- * WebGL, or when the map fails, it is the plain grid sketch.
+ * exactly that frame (TripLiveMap). The map then draws the route and the place
+ * markers itself, so they move with it in the same frame; the SVG keeps the
+ * names, the callout and the edge cues. Those are laid out once a move
+ * settles (so a flight leg cut by the view still ends in an edge cue) and slid
+ * along with the camera while it moves, without a React render. Zoomed in
+ * past DETAIL_MIN_ZOOM (with `tripId`), the area in view is fetched in detail
+ * and drawn instead of the coarse whole-trip route. Without a token or WebGL,
+ * or when the map fails, it is the plain grid sketch.
  */
 export function TripRouteSketch({
   days,
   labels,
   references = [],
-  highlight,
+  highlight = null,
   focus = null,
   activeDay = null,
+  tripId = null,
   minHeight = 360,
   maxHeight = 680,
   ariaLabel,
@@ -1163,17 +1199,106 @@ export function TripRouteSketch({
   focus?: readonly Point[] | null;
   /** A day to bring forward (the itinerary day in view); the others fade back. */
   activeDay?: string | null;
+  /** The trip, for the live map's zoomed-in route detail (none without it). */
+  tripId?: string | null;
   minHeight?: number;
   maxHeight?: number;
   ariaLabel: string;
 }) {
   const { ref, width } = useWidth<HTMLDivElement>(506);
-  const all: Point[] = [...days.flatMap((d) => d.points), ...labels];
+  const all = useMemo<Point[]>(() => [...days.flatMap((d) => d.points), ...labels], [days, labels]);
   const focused = (focus?.length ?? 0) >= 2;
-  const fit = focused ? [...(focus ?? [])] : all;
+  const fit = useMemo<Point[]>(() => (focused ? [...(focus ?? [])] : all), [focused, focus, all]);
   const height = sketchHeight(fit, width, minHeight, Math.max(minHeight, maxHeight));
-  const frame = fitMercator(fit.length > 0 ? fit : [{ lat: 0, lon: 0 }], width, height, 40);
+  const frame = useMemo(
+    () => fitMercator(fit.length > 0 ? fit : [{ lat: 0, lon: 0 }], width, height, 40),
+    [fit, width, height]
+  );
   const basemap = useLiveBasemap();
+  const live = basemap.view;
+  // The map draws the route and markers itself once it has loaded.
+  const gl = basemap.state === "loaded";
+  const detail = useRouteDetail(gl ? tripId : null, live);
+  const routeDays = useMemo(
+    () => (detail ? mergeRouteDetail(days, detail, kstDay) : days),
+    [days, detail]
+  );
+  // With a basemap on (or coming) the map names the places; the faint
+  // reference cities are only the fallback's geography.
+  const showRefs = basemap.state === "off" || basemap.state === "error";
+  const showGrid = !gl;
+  const layout = useMemo(
+    () =>
+      layoutRouteSketch({
+        days: routeDays,
+        labels,
+        references,
+        highlight,
+        fit,
+        focused,
+        project: live?.project ?? frame.project,
+        width,
+        height,
+        showRefs,
+        // The attribution's corner is kept clear while the map is coming too, so
+        // the labels don't shift when it lands.
+        reserveCredit: basemap.state === "pending" || basemap.state === "loaded",
+        reserveMapChrome: basemap.state === "pending" || basemap.state === "loaded",
+        clip: focused || (live?.moved ?? false),
+        live: live ? { visible: live.visible, center: live.center } : null,
+        drawPaths: !gl,
+      }),
+    [
+      routeDays,
+      labels,
+      references,
+      highlight,
+      fit,
+      focused,
+      live,
+      frame,
+      width,
+      height,
+      showRefs,
+      basemap.state,
+      gl,
+    ]
+  );
+  const { paths, markers, markerText, drawn, hl, callout, cues, refs } = layout;
+
+  const lines = useMemo(() => routeLines(routeDays), [routeDays]);
+  const markerGeo = useMemo(() => markerPoints(labels), [labels]);
+  const skipped = useMemo(() => skippedFlights(layout.skips), [layout.skips]);
+  const drawnKeys = useMemo(() => [...drawn], [drawn]);
+  const liveRoute = useMemo<LiveRoute>(
+    () => ({ lines, markers: markerGeo, activeDay, skipped, drawn: drawnKeys }),
+    [lines, markerGeo, activeDay, skipped, drawnKeys]
+  );
+
+  // While the camera moves, each name (and the callout) slides with the point
+  // it belongs to: a handful of projections per map frame, set straight on
+  // the SVG. The full layout waits for the move to settle.
+  const svgRef = useRef<SVGSVGElement>(null);
+  const anchors: Anchor[] = gl
+    ? [
+        ...markerText.map(({ label, x, y }) => ({ lat: label.lat, lon: label.lon, x, y })),
+        ...(hl && highlight ? [{ lat: highlight.lat, lon: highlight.lon, x: hl.x, y: hl.y }] : []),
+      ]
+    : [];
+  const anchorsRef = useRef(anchors);
+  anchorsRef.current = anchors;
+  const projectorRef = useRef<LiveProjector | null>(null);
+  const onFrame = useCallback((projector: LiveProjector | null) => {
+    projectorRef.current = projector;
+    if (projector && svgRef.current) slideAnchors(svgRef.current, anchorsRef.current, projector);
+  }, []);
+  // A new layout starts from where its anchors are now (the camera may have
+  // moved on since the view it was laid out for).
+  useLayoutEffect(() => {
+    if (projectorRef.current && svgRef.current)
+      slideAnchors(svgRef.current, anchorsRef.current, projectorRef.current);
+  });
+
   if (all.length < 2) {
     return (
       <div className="grid h-60 place-items-center rounded-[14px] bg-sunken text-[13px] text-ink-3 shadow-[inset_0_0_0_1px_var(--line)]">
@@ -1181,30 +1306,8 @@ export function TripRouteSketch({
       </div>
     );
   }
-  const live = basemap.view;
-  // With a basemap on (or coming) the map names the places; the faint
-  // reference cities are only the fallback's geography.
-  const showRefs = basemap.state === "off" || basemap.state === "error";
-  const showGrid = basemap.state !== "loaded";
-  const { paths, markers, markerText, drawn, hl, callout, cues, refs } = layoutRouteSketch({
-    days,
-    labels,
-    references,
-    highlight: highlight ?? null,
-    fit,
-    focused,
-    project: live?.project ?? frame.project,
-    width,
-    height,
-    showRefs,
-    // The attribution's corner is kept clear while the map is coming too, so
-    // the labels don't shift when it lands.
-    reserveCredit: basemap.state === "pending" || basemap.state === "loaded",
-    reserveMapChrome: basemap.state === "pending" || basemap.state === "loaded",
-    clip: focused || (live?.moved ?? false),
-    live: live ? { visible: live.visible, center: live.center } : null,
-  });
 
+  const calloutIndex = markerText.length;
   return (
     <div
       ref={ref}
@@ -1216,19 +1319,23 @@ export function TripRouteSketch({
           <TripLiveMap
             frame={frame}
             opacity={BASEMAP_OPACITY}
+            route={liveRoute}
             onState={basemap.setMapState}
             onView={basemap.setView}
+            onFrame={onFrame}
           />
         </LiveMapBoundary>
       ) : null}
       {/* Gestures pass through the drawing to the map under it. */}
       <svg
+        ref={svgRef}
         width={width}
         height={height}
         style={{ width: "100%", height: "auto" }}
         viewBox={`0 0 ${width} ${height}`}
         role="img"
         aria-label={ariaLabel}
+        data-route-layer={gl ? "map" : "svg"}
         className="pointer-events-none relative block rounded-[14px] shadow-[inset_0_0_0_1px_var(--line)]"
       >
         {showGrid
@@ -1239,25 +1346,27 @@ export function TripRouteSketch({
               </g>
             ))
           : null}
-        {days.map((day) => {
-          const s = STROKE[day.role];
-          const dim = activeDay !== null && day.day !== activeDay;
-          return (
-            <path
-              key={day.day}
-              data-day={day.day}
-              d={paths.get(day.day)}
-              fill="none"
-              stroke={s.color}
-              strokeWidth={s.width}
-              strokeDasharray={s.dash}
-              strokeLinejoin="round"
-              strokeLinecap="round"
-              opacity={dim ? 0.22 : 1}
-              className="transition-opacity duration-300 ease-out motion-reduce:transition-none"
-            />
-          );
-        })}
+        {gl
+          ? null
+          : days.map((day) => {
+              const s = STROKE[day.role];
+              const dim = activeDay !== null && day.day !== activeDay;
+              return (
+                <path
+                  key={day.day}
+                  data-day={day.day}
+                  d={paths.get(day.day)}
+                  fill="none"
+                  stroke={s.color}
+                  strokeWidth={s.width}
+                  strokeDasharray={s.dash}
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                  opacity={dim ? 0.22 : 1}
+                  className="transition-opacity duration-300 ease-out motion-reduce:transition-none"
+                />
+              );
+            })}
         {cues.map(({ day, role, cue, text }) => {
           const s = STROKE[role];
           const dim = activeDay !== null && day !== activeDay;
@@ -1315,35 +1424,37 @@ export function TripRouteSketch({
             </text>
           </g>
         ))}
-        {markers
-          .filter(({ label }) => drawn.has(label.key))
-          .map(({ label, x, y }) =>
-            label.kind === "station" ? (
-              <rect
-                key={label.key}
-                x={x - 3.5}
-                y={y - 3.5}
-                width={7}
-                height={7}
-                rx={1.5}
-                fill="var(--surface)"
-                stroke="var(--ink2)"
-                strokeWidth={1.5}
-              />
-            ) : (
-              <circle
-                key={label.key}
-                cx={x}
-                cy={y}
-                r={4.5}
-                fill="var(--surface)"
-                stroke="var(--ink)"
-                strokeWidth={1.8}
-              />
-            )
-          )}
+        {gl
+          ? null
+          : markers
+              .filter(({ label }) => drawn.has(label.key))
+              .map(({ label, x, y }) =>
+                label.kind === "station" ? (
+                  <rect
+                    key={label.key}
+                    x={x - 3.5}
+                    y={y - 3.5}
+                    width={7}
+                    height={7}
+                    rx={1.5}
+                    fill="var(--surface)"
+                    stroke="var(--ink2)"
+                    strokeWidth={1.5}
+                  />
+                ) : (
+                  <circle
+                    key={label.key}
+                    cx={x}
+                    cy={y}
+                    r={4.5}
+                    fill="var(--surface)"
+                    stroke="var(--ink)"
+                    strokeWidth={1.8}
+                  />
+                )
+              )}
         {hl && callout ? (
-          <g>
+          <g data-anchor={gl ? calloutIndex : undefined}>
             <line
               x1={hl.x}
               y1={hl.y}
@@ -1372,25 +1483,56 @@ export function TripRouteSketch({
           </g>
         ) : null}
         {/* Label text last, so a marker or callout never covers a name. */}
-        {markerText.map(({ label, tx, ty, anchor }) => (
-          <text
-            key={`t-${label.key}`}
-            x={tx}
-            y={ty}
-            textAnchor={anchor}
-            className={cn(
-              "text-xs font-medium",
-              label.kind === "station" ? "fill-ink-2" : "fill-ink"
-            )}
-            style={{ paintOrder: "stroke", stroke: "var(--sunken)", strokeWidth: 3 }}
-          >
-            {label.text}
-          </text>
+        {markerText.map(({ label, tx, ty, anchor }, i) => (
+          <g key={`t-${label.key}`} data-anchor={gl ? i : undefined}>
+            <text
+              x={tx}
+              y={ty}
+              textAnchor={anchor}
+              className={cn(
+                "text-xs font-medium",
+                label.kind === "station" ? "fill-ink-2" : "fill-ink"
+              )}
+              style={{ paintOrder: "stroke", stroke: "var(--sunken)", strokeWidth: 3 }}
+            >
+              {label.text}
+            </text>
+          </g>
         ))}
-        {basemap.state === "loaded" ? <BasemapCredit width={width} height={height} /> : null}
+        {gl ? <BasemapCredit width={width} height={height} /> : null}
       </svg>
     </div>
   );
+}
+
+/** A point the overlay pins something to, and where the last layout put it. */
+interface Anchor {
+  lat: number;
+  lon: number;
+  x: number;
+  y: number;
+}
+
+/**
+ * Slide each pinned group (`data-anchor` = its index in `anchors`) by how far
+ * its point has moved on screen since the layout, hiding it while the point is
+ * on the far side of the globe.
+ */
+function slideAnchors(svg: SVGSVGElement, anchors: readonly Anchor[], projector: LiveProjector) {
+  for (const el of svg.querySelectorAll<SVGGElement>("g[data-anchor]")) {
+    const a = anchors[Number(el.dataset.anchor)];
+    if (!a) continue;
+    if (!projector.visible(a)) {
+      el.setAttribute("visibility", "hidden");
+      continue;
+    }
+    el.removeAttribute("visibility");
+    const p = projector.project(a);
+    const dx = p.x - a.x;
+    const dy = p.y - a.y;
+    if (Math.abs(dx) < 0.05 && Math.abs(dy) < 0.05) el.removeAttribute("transform");
+    else el.setAttribute("transform", `translate(${dx.toFixed(2)} ${dy.toFixed(2)})`);
+  }
 }
 
 /** Small single-color sketch of one walk (hero day): path + stop circles. */
