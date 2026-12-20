@@ -53,7 +53,8 @@ export function shortDay(key: string): string {
   return `${Number(key.slice(8))}일 (${weekdayOf(key)})`;
 }
 
-function kstDay(iso: string): string {
+/** The KST calendar day of an instant, `YYYY-MM-DD`. */
+export function kstDay(iso: string): string {
   return toKstCalendarDate(new Date(iso));
 }
 

@@ -19,6 +19,7 @@ vi.mock("@/db", async (importOriginal) => {
 });
 vi.mock("@/lib/logger", () => ({ logger: { error: vi.fn() } }));
 
+import { DETAIL_MAX_POINTS, DETAIL_MIN_ZOOM, expandBbox } from "@/modules/travel/route-detail";
 import {
   getSampledRowNumbers,
   MAX_ROUTE_POINTS,
@@ -229,5 +230,149 @@ describe("GET /api/trips/:id/route-points", () => {
     expect(body.count).toBe(body.points.length);
     expect(body.points[0].timestamp).toBe("2026-07-15T00:00:00.000Z");
     expect(body.points.at(-1).timestamp).toBe("2026-07-15T00:18:19.000Z");
+  });
+});
+
+describe("GET /api/trips/:id/route-points?bbox=&zoom= (zoomed-in detail)", () => {
+  const trip = { id: "trip-1", startDate: "2026-07-15", endDate: "2026-07-18" };
+  const bbox = "127,37,127.1,37.1";
+
+  function detailRequest(query = `bbox=${bbox}&zoom=15`) {
+    return new NextRequest(`http://localhost/api/trips/trip-1/route-points?${query}`);
+  }
+
+  function createDetailDb(
+    ownerRows: unknown[],
+    shapeRows: unknown[] = [],
+    rawRows: unknown[] = []
+  ) {
+    const execute = vi
+      .fn()
+      .mockResolvedValueOnce({ rows: shapeRows })
+      .mockResolvedValueOnce({ rows: rawRows });
+    const select = vi.fn().mockReturnValueOnce(createBuilder(ownerRows));
+    return { db: { select, execute }, execute, select };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.getAuthenticatedUser.mockResolvedValue({ user: { id: "user-1" }, error: null });
+  });
+
+  it.each([
+    "bbox=127,37,127.1&zoom=15",
+    `bbox=${bbox}&zoom=${DETAIL_MIN_ZOOM - 1}`,
+    `bbox=${bbox}&zoom=14.5`,
+    `bbox=${bbox}`,
+    "zoom=15",
+    "bbox=127.1,37,127,37.1&zoom=15",
+    "bbox=120,30,130,40&zoom=15",
+  ])("rejects %s with 400 before touching trip data", async (query) => {
+    const { db, execute, select } = createDetailDb([trip]);
+    mocks.getDb.mockReturnValue(db);
+
+    const response = await GET(detailRequest(query), context());
+
+    expect(response.status).toBe(400);
+    expect(select).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("returns 404 for a cross-user or missing trip without querying GPS", async () => {
+    const { db, execute } = createDetailDb([]);
+    mocks.getDb.mockReturnValue(db);
+
+    const response = await GET(detailRequest(), context("other-user-trip"));
+
+    expect(response.status).toBe(404);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("filters both reads to the owner, the trip window and the bbox plus its margin", async () => {
+    const { db, execute } = createDetailDb([trip]);
+    mocks.getDb.mockReturnValue(db);
+
+    const response = await GET(detailRequest(), context());
+    const body = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(execute).toHaveBeenCalledTimes(2);
+    const area = expandBbox({ west: 127, south: 37, east: 127.1, north: 37.1 }, 0.25);
+    expect(body.bbox).toEqual(area);
+    expect(body.zoom).toBe(15);
+    const window = getKstDateWindow(trip.startDate, trip.endDate);
+    for (const call of execute.mock.calls) {
+      const query = new PgDialect().sqlToQuery(call[0]);
+      expect(query.params).toContain("user-1");
+      expect(query.params).toContain(timestampParam(locationPoints.timestamp, window.start));
+      expect(query.params).toContain(timestampParam(locationPoints.timestamp, window.end));
+      expect(query.params).not.toContain(window.start);
+      for (const edge of [area.west, area.south, area.east, area.north]) {
+        expect(query.params).toContain(edge);
+      }
+    }
+  });
+
+  it("prefers road-matched shapes and fills their gaps with raw GPS", async () => {
+    const t = (iso: string) => Date.parse(iso);
+    const shapeRows = [
+      {
+        segment_id: "seg-1",
+        start_time: "2026-07-15 00:00:00",
+        lat: "37.01",
+        lon: "127.01",
+        epoch_ms: String(t("2026-07-15T00:00:00Z")),
+      },
+      {
+        segment_id: "seg-1",
+        start_time: "2026-07-15 00:00:00",
+        lat: "37.02",
+        lon: "127.02",
+        epoch_ms: String(t("2026-07-15T00:00:10Z")),
+      },
+    ];
+    const rawRows = [
+      // Covered by the shape: dropped.
+      { lat: "37.015", lon: "127.03", accuracy: "8", timestamp: "2026-07-15 00:00:05" },
+      // After it: kept.
+      { lat: "37.05", lon: "127.05", accuracy: "8", timestamp: "2026-07-15 00:10:00" },
+    ];
+    const { db } = createDetailDb([trip], shapeRows, rawRows);
+    mocks.getDb.mockReturnValue(db);
+
+    const body = await (await GET(detailRequest(), context())).json();
+
+    expect(body.points.map((p: { lat: number }) => p.lat)).toEqual([37.01, 37.02, 37.05]);
+    expect(body.points.map((p: { timestamp: string }) => p.timestamp)).toEqual([
+      "2026-07-15T00:00:00.000Z",
+      "2026-07-15T00:00:10.000Z",
+      "2026-07-15T00:10:00.000Z",
+    ]);
+    expect(body.truncated).toBe(false);
+  });
+
+  it("caps the response at DETAIL_MAX_POINTS and says so", async () => {
+    const start = Date.parse("2026-07-15T00:00:00Z");
+    // ~11 m apart (more than a pixel at zoom 15): simplification keeps them all.
+    const shapeRows = Array.from({ length: DETAIL_MAX_POINTS + 500 }, (_, i) => ({
+      segment_id: "seg-1",
+      start_time: "2026-07-15 00:00:00",
+      lat: String(37 + i * 0.0001),
+      lon: "127.05",
+      epoch_ms: String(start + i * 1000),
+    }));
+    const { db } = createDetailDb([trip], shapeRows);
+    mocks.getDb.mockReturnValue(db);
+
+    const body = await (await GET(detailRequest(), context())).json();
+
+    expect(body.points.length).toBeLessThanOrEqual(DETAIL_MAX_POINTS);
+    expect(body.count).toBe(body.points.length);
+    expect(body.truncated).toBe(true);
+    expect(body.points[0].timestamp).toBe(new Date(start).toISOString());
+    expect(body.points.at(-1).timestamp).toBe(
+      new Date(start + (DETAIL_MAX_POINTS + 499) * 1000).toISOString()
+    );
   });
 });
