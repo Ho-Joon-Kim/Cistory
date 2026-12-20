@@ -48,6 +48,7 @@ async function readUserSettings(userId: string): Promise<UserSettings> {
           tossMyName: users.tossMyName,
           wakatimeApiKey: users.wakatimeApiKey,
           healthImportApiKey: users.healthImportApiKey,
+          einkApiKey: users.einkApiKey,
           lastLat: users.lastLat,
           lastLon: users.lastLon,
         })
@@ -110,6 +111,7 @@ async function readUserSettings(userId: string): Promise<UserSettings> {
     healthEcgGranted: hasHealthScope(health?.scope, "ecg"),
     healthIrnGranted: hasHealthScope(health?.scope, "irn"),
     hasHealthImportKey: !!row.healthImportApiKey,
+    hasEinkKey: !!row.einkApiKey,
   };
 }
 

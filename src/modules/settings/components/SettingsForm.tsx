@@ -51,6 +51,7 @@ import type { LocationSummary, UserSettings } from "../types";
 import { AccountRolesCard, isSuspectAccount } from "./AccountRolesCard";
 import { DbBenchmarkCard } from "./DbBenchmarkCard";
 import { DisclosureRow } from "./DisclosureRow";
+import { EinkSettings } from "./EinkSettings";
 import { HealthImportSettings } from "./HealthImportSettings";
 import { HealthSettings } from "./HealthSettings";
 import { LocationBackfillCard } from "./LocationBackfillCard";
@@ -793,6 +794,14 @@ function buildConnections(
       status: settings.hasHealthImportKey ? "ok" : "disconnected",
       meta: settings.hasHealthImportKey ? "휴대폰 가져오기 키 사용 중" : "키 없음",
       body: () => <HealthImportSettings hasKey={settings.hasHealthImportKey} />,
+    },
+    {
+      id: "eink",
+      name: "e-ink 대시보드",
+      icon: "health",
+      status: settings.hasEinkKey ? "ok" : "disconnected",
+      meta: settings.hasEinkKey ? "이미지 토큰 사용 중" : "토큰 없음",
+      body: () => <EinkSettings hasKey={settings.hasEinkKey} />,
     },
     {
       id: "google-health",

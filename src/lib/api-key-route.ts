@@ -21,7 +21,11 @@ import { getDb, users } from "@/db";
 import { getAuthenticatedUser } from "@/lib/auth-helpers";
 import { logger } from "@/lib/logger";
 
-type ApiKeyColumn = "ownTracksApiKey" | "tossNotificationApiKey" | "healthImportApiKey";
+type ApiKeyColumn =
+  | "ownTracksApiKey"
+  | "tossNotificationApiKey"
+  | "healthImportApiKey"
+  | "einkApiKey";
 
 interface Options {
   column: ApiKeyColumn;
