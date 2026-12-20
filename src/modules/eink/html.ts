@@ -203,8 +203,7 @@ li.late .t{background:#000;color:#fff;padding:0 8px;min-width:0}
 .wev.allday span{display:inline-block;background:#000;color:#fff;padding:0 6px;margin-bottom:2px}
 `;
 
-export function renderDashboardHtml(data: DashboardData, layout: Layout = "month"): string {
-  const { hm } = kstParts(data.now);
+export function renderDashboardHtml(data: DashboardData, layout: Layout = "week"): string {
   const body =
     layout === "month"
       ? `<div class="body"><div class="cal" style="flex:1.75">${monthCalendar(data)}</div>
@@ -212,9 +211,14 @@ export function renderDashboardHtml(data: DashboardData, layout: Layout = "month
 <section style="margin-top:18px"><h2>오늘의 할 일</h2>${todoPanel(data, 9)}</section></div></div>`
       : `<div class="body" style="flex-direction:column;gap:20px"><div class="cal" style="flex:1.5">${weekCalendar(data)}</div>
 <section style="flex:1;min-height:0;overflow:hidden"><h2>오늘의 할 일</h2><div style="columns:2;column-gap:48px">${todoPanel(data, 8)}</div></section></div>`;
-  const title = layout === "month" ? `${Number(data.today.slice(5, 7))}월` : dayLabel(data.today);
+  const ws = weekStart(data.today);
+  const we = shiftDateKey(ws, 6);
+  const [wm, wd] = [Number(ws.slice(5, 7)), Number(ws.slice(8))];
+  const [em, ed] = [Number(we.slice(5, 7)), Number(we.slice(8))];
+  const title =
+    layout === "month"
+      ? `${data.today.slice(0, 4)}년 ${Number(data.today.slice(5, 7))}월`
+      : `${wm}월 ${wd}일 – ${em === wm ? "" : `${em}월 `}${ed}일`;
   return `<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>${CSS}</style></head><body>
-<header><div class="d">${esc(layout === "month" ? `${data.today.slice(0, 4)}년 ${title}` : title)}</div><div class="c">${esc(
-    dayLabel(data.today)
-  )} ${esc(hm)} 기준</div></header>${body}</body></html>`;
+<header><div class="d">${esc(title)}</div><div class="c">${esc(dayLabel(data.today))}</div></header>${body}</body></html>`;
 }

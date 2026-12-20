@@ -1,6 +1,6 @@
 import sharp from "sharp";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { CACHE_TTL_MS, clearEinkCache, GRAY_LEVELS, getCachedPng, toSixteenGray } from "./png";
+import { cacheTtlMs, clearEinkCache, GRAY_LEVELS, getCachedPng, toSixteenGray } from "./png";
 
 describe("toSixteenGray", () => {
   it("keeps size and uses at most 16 distinct gray values", async () => {
@@ -40,7 +40,7 @@ describe("getCachedPng", () => {
     expect(render).toHaveBeenCalledTimes(1);
     await getCachedPng("k", render, { now: 2000, refresh: true });
     expect(render).toHaveBeenCalledTimes(2);
-    const c = await getCachedPng("k", render, { now: 2000 + CACHE_TTL_MS + 1 });
+    const c = await getCachedPng("k", render, { now: 2000 + cacheTtlMs() + 1 });
     expect(c.hit).toBe(false);
     expect(render).toHaveBeenCalledTimes(3);
   });
@@ -49,5 +49,17 @@ describe("getCachedPng", () => {
     const render = vi.fn(async () => Buffer.from("png"));
     await Promise.all([getCachedPng("k2", render), getCachedPng("k2", render)]);
     expect(render).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("cacheTtlMs", () => {
+  it("defaults to 60 s and reads EINK_CACHE_TTL_SECONDS", () => {
+    delete process.env.EINK_CACHE_TTL_SECONDS;
+    expect(cacheTtlMs()).toBe(60_000);
+    process.env.EINK_CACHE_TTL_SECONDS = "300";
+    expect(cacheTtlMs()).toBe(300_000);
+    process.env.EINK_CACHE_TTL_SECONDS = "x";
+    expect(cacheTtlMs()).toBe(60_000);
+    delete process.env.EINK_CACHE_TTL_SECONDS;
   });
 });

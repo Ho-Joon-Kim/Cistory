@@ -45,6 +45,7 @@ describe("renderDashboardHtml", () => {
       expect(html).toContain("불러오지 못함");
       expect(html).not.toContain("컨디션");
       expect(html).toContain("12월 20일 (일)");
+      expect(html).not.toContain("기준");
     }
   });
 

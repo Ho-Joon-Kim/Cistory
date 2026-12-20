@@ -12,7 +12,9 @@ vi.mock("@/lib/api-auth", () => ({
   verifyApiKey,
   enforceRateLimit: () => ({ allowed: true }),
 }));
-vi.mock("@/modules/eink/html", () => ({ renderDashboardHtml: () => "<html></html>" }));
+vi.mock("@/modules/eink/html", () => ({
+  renderDashboardHtml: (_d: unknown, layout: string) => `<html>${layout}</html>`,
+}));
 vi.mock("@/modules/eink/data", () => ({ loadDashboardData: load }));
 vi.mock("@/modules/eink/png", async (orig) => ({
   ...(await orig<typeof import("@/modules/eink/png")>()),
@@ -20,6 +22,8 @@ vi.mock("@/modules/eink/png", async (orig) => ({
 }));
 
 import { clearEinkCache } from "@/modules/eink/png";
+import { GET as monthGET } from "../month.png/route";
+import { GET as weekGET } from "../week.png/route";
 import { GET } from "./route";
 
 const req = (qs: string) => new NextRequest(`http://localhost/api/eink/dashboard.png${qs}`);
@@ -63,10 +67,23 @@ describe("GET /api/eink/dashboard.png", () => {
     expect(refreshed.headers.get("x-cache")).toBe("MISS");
   });
 
-  it("caches month and week layouts separately", async () => {
+  it("defaults to week on dashboard.png, honours layout=month, caches layouts separately", async () => {
     await GET(req("?token=ei_ok"));
-    const week = await GET(req("?token=ei_ok&layout=week"));
-    expect(week.headers.get("x-cache")).toBe("MISS");
+    expect(render.mock.calls[0][0]).toContain("week");
+    const month = await GET(req("?token=ei_ok&layout=month"));
+    expect(month.headers.get("x-cache")).toBe("MISS");
+    expect(render.mock.calls[1][0]).toContain("month");
     expect(render).toHaveBeenCalledTimes(2);
+  });
+
+  it("week.png and month.png fix their layout and share cache with the same layout", async () => {
+    const w = await weekGET(req("?token=ei_ok&layout=month"));
+    expect(w.headers.get("x-cache")).toBe("MISS");
+    expect(render.mock.calls[0][0]).toContain("week");
+    const m = await monthGET(req("?token=ei_ok"));
+    expect(m.headers.get("x-cache")).toBe("MISS");
+    expect(render.mock.calls[1][0]).toContain("month");
+    expect((await GET(req("?token=ei_ok"))).headers.get("x-cache")).toBe("HIT");
+    expect((await monthGET(req("?token=nope"))).status).toBe(401);
   });
 });

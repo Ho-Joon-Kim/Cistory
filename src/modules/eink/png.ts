@@ -6,7 +6,13 @@ import sharp from "sharp";
 import { EINK_VIEWPORT } from "./html";
 
 export const GRAY_LEVELS = 16;
-export const CACHE_TTL_MS = 5 * 60 * 1000;
+/** Default 60 s; override with EINK_CACHE_TTL_SECONDS (0 disables caching). */
+export function cacheTtlMs(): number {
+  const raw = Number(process.env.EINK_CACHE_TTL_SECONDS);
+  return Number.isFinite(raw) && raw >= 0 && process.env.EINK_CACHE_TTL_SECONDS
+    ? raw * 1000
+    : 60_000;
+}
 
 const CHROMIUM_CANDIDATES = [
   "/usr/bin/chromium",
@@ -83,7 +89,7 @@ export async function getCachedPng(
 ): Promise<{ png: Buffer; hit: boolean; age: number }> {
   const now = opts.now ?? Date.now();
   const hit = cache.get(key);
-  if (hit && !opts.refresh && now - hit.at < CACHE_TTL_MS) {
+  if (hit && !opts.refresh && now - hit.at < cacheTtlMs()) {
     return { png: hit.png, hit: true, age: Math.round((now - hit.at) / 1000) };
   }
   let pending = inflight.get(key);
