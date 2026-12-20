@@ -7,6 +7,7 @@ import { formatCount } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { fitMercator, type MercatorFrame, mercatorSpans, staticMapUrl } from "../basemap";
 import type { RouteDay } from "../detail-model";
+import { greatCircleBetween, greatCirclePoint } from "../great-circle";
 import { DISTRICT_MAX_FRAME_KM, type ReferenceCity } from "../reference-cities";
 import {
   DISTANT_LEG_KM,
@@ -430,6 +431,19 @@ export interface EdgeCue {
 /** A flight with one end in the frame is cut once it runs this share of the frame's short side inside it. */
 const PASS_OVER_INSIDE_SHARE = 0.35;
 
+/** Screen-space options for a live (globe or Mercator) camera. */
+export interface PassOverOptions {
+  /** Points strictly between a long hop's ends (its great circle), drawn instead of a chord. */
+  curve?: (a: Point, b: Point) => Point[];
+  /** Whether a point faces the camera (false on the far side of a globe). */
+  visible?: (p: Point) => boolean;
+  /**
+   * A run of flights whose ground ends are both in view is drawn whole (a
+   * world view shows the way out and back as lines), not cut.
+   */
+  keepInView?: boolean;
+}
+
 /**
  * Hops a focused sketch leaves undrawn: long ones (≥ LONG_HOP_KM, a flight)
  * that cut across the frame — with both ends outside it, or from an airport
@@ -440,27 +454,56 @@ const PASS_OVER_INSIDE_SHARE = 0.35;
  * so no stub of it is left at the edge. A flight that just leaves past the
  * nearby edge (Jeju airport on the island's north coast, toward Seoul) is
  * still drawn. Indices i of the hop points[i] → points[i + 1].
+ *
+ * On a live map (`options`) a flight is measured along its great circle, only
+ * where it faces the camera, and with `keepInView` a run of flights whose
+ * ground ends are both in view is kept whole.
  */
 export function passOvers(
   points: readonly Point[],
   project: (p: Point) => { x: number; y: number },
   width: number,
-  height: number
+  height: number,
+  options: PassOverOptions = {}
 ): Set<number> {
+  const { curve, visible, keepInView = false } = options;
   const frame: Rect = { x: 0, y: 0, w: width, h: height };
+  const seen = (p: Point) => !visible || visible(p);
   const skip = new Set<number>();
   const long = points.slice(1).map((p, i) => kmBetween(points[i], p) >= LONG_HOP_KM);
   // A fix with a flight on both sides was taken in the air: a hop to or from
   // it is never part of a drawn ground path, however little of it shows.
   const midAir = (j: number) => j > 0 && j < points.length - 1 && long[j - 1] && long[j];
+  // Runs of flights whose takeoff and landing are both in view stay drawn.
+  const kept = new Set<number>();
+  if (keepInView) {
+    for (let i = 0; i < long.length; i++) {
+      if (!long[i]) continue;
+      let e = i;
+      while (e + 1 < long.length && long[e + 1]) e++;
+      const ends = [points[i], points[e + 1]];
+      if (ends.every((p) => seen(p) && inRect(project(p), frame)))
+        for (let k = i; k <= e; k++) kept.add(k);
+      i = e;
+    }
+  }
   for (let i = 0; i + 1 < points.length; i++) {
-    if (!long[i]) continue;
-    const a = project(points[i]);
-    const b = project(points[i + 1]);
-    const t = clipParams(a, b, frame);
-    if (!t) continue;
-    const inside = (t[1] - t[0]) * Math.hypot(b.x - a.x, b.y - a.y);
-    const pass = !inRect(a, frame) && !inRect(b, frame);
+    if (!long[i] || kept.has(i)) continue;
+    const samples = [points[i], ...(curve ? curve(points[i], points[i + 1]) : []), points[i + 1]];
+    const shown = samples.map(seen);
+    const pts = samples.map(project);
+    let inside = 0;
+    let crossesFrame = false;
+    for (let k = 0; k + 1 < pts.length; k++) {
+      if (!shown[k] || !shown[k + 1]) continue;
+      const t = clipParams(pts[k], pts[k + 1], frame);
+      if (!t) continue;
+      crossesFrame = true;
+      inside += (t[1] - t[0]) * Math.hypot(pts[k + 1].x - pts[k].x, pts[k + 1].y - pts[k].y);
+    }
+    if (!crossesFrame) continue;
+    const inView = (k: number) => shown[k] && inRect(pts[k], frame);
+    const pass = !inView(0) && !inView(pts.length - 1);
     const across = inside >= Math.min(width, height) * PASS_OVER_INSIDE_SHARE;
     if (pass || across || midAir(i) || midAir(i + 1)) skip.add(i);
   }
@@ -492,12 +535,13 @@ export function legCrossing(
   width: number,
   height: number,
   inset: number,
-  taken: readonly EdgeCue[] = []
+  taken: readonly EdgeCue[] = [],
+  hidden: ReadonlySet<number> = new Set()
 ): EdgeCue | null {
   const r: Rect = { x: inset, y: inset, w: width - inset * 2, h: height - inset * 2 };
   const order = pts.slice(1).map((_, i) => (role === "out" ? i : pts.length - 2 - i));
   for (const i of order) {
-    if (skip.has(i)) continue;
+    if (skip.has(i) || hidden.has(i)) continue;
     const a = pts[i];
     const b = pts[i + 1];
     const entering = role === "out" && !inRect(a, r) && inRect(b, r);
@@ -516,7 +560,7 @@ export function legCrossing(
     const { x, y } = slideClear(hit.x, hit.y, r, taken);
     return { x, y, angle: (angle * 180) / Math.PI };
   }
-  return flightCrossing(pts, skip, role, r, taken);
+  return flightCrossing(pts, skip, role, r, taken, hidden);
 }
 
 /**
@@ -528,14 +572,19 @@ function flightCrossing(
   skip: ReadonlySet<number>,
   role: "out" | "back",
   r: Rect,
-  taken: readonly EdgeCue[]
+  taken: readonly EdgeCue[],
+  hidden: ReadonlySet<number>
 ): EdgeCue | null {
   const hops = [...skip].sort((p, q) => (role === "out" ? q - p : p - q));
   for (const i of hops) {
+    if (hidden.has(i)) continue;
     const a = pts[i];
     const b = pts[i + 1];
-    // Only a flight that lands (out) or takes off (back) inside the frame.
-    if (!inRect(role === "out" ? b : a, r)) continue;
+    // Only a flight that lands (out) or takes off (back) inside the frame,
+    // where it crosses the frame (a flight drawn as a great circle is many
+    // hops; its last one inside starts inside too).
+    const [from, to] = role === "out" ? [a, b] : [b, a];
+    if (!inRect(to, r) || inRect(from, r)) continue;
     const t = clipParams(a, b, r);
     if (!t) continue;
     const at = role === "out" ? t[0] : t[1];
@@ -629,10 +678,12 @@ interface LegCue {
 function placeMarkers(
   labels: SketchLabel[],
   project: (p: Point) => { x: number; y: number },
-  frame: { width: number; height: number } | null
+  frame: { width: number; height: number } | null,
+  visible: (p: Point) => boolean = () => true
 ): { label: SketchLabel; x: number; y: number }[] {
   const markers: { label: SketchLabel; x: number; y: number }[] = [];
   for (const label of labels) {
+    if (!visible(label)) continue;
     const { x, y } = project(label);
     const cut = frame && (x < 8 || x > frame.width - 8 || y < 8 || y > frame.height - 8);
     if (cut || markers.some((m) => Math.hypot(m.x - x, m.y - y) < 10)) continue;
@@ -641,17 +692,28 @@ function placeMarkers(
   return markers;
 }
 
+/** A day's route as drawn: screen points of its (curved) polyline and the hops left out. */
+interface Track {
+  pts: { x: number; y: number }[];
+  /** Hops (i → i + 1) of a flight left undrawn over the view. */
+  skip: Set<number>;
+  /** Hops with an end on the far side of the globe. */
+  hidden: Set<number>;
+}
+
 /**
  * Edge cues for the ways out and back that run off a focused sketch. A leg
- * whose flight over the frame was left undrawn (`skips`) is cued where its
- * drawn part really crosses the frame; any other at the edge toward its far end.
+ * whose flight over the frame was left undrawn (`skip`) is cued where its
+ * drawn part really crosses the frame; any other at the edge toward its far
+ * end (`toward`: its screen position, or a direction for one on the far side
+ * of a globe).
  */
 function legCues(
   days: RouteDay[],
-  project: (p: Point) => { x: number; y: number },
+  tracks: ReadonlyMap<string, Track>,
+  toward: (end: Point) => { x: number; y: number },
   width: number,
   height: number,
-  skips: ReadonlyMap<string, ReadonlySet<number>>,
   distant: (end: Point) => boolean,
   textOf: (role: "out" | "back", end: Point) => string | null,
   place: (cue: EdgeCue, w: number) => Rect | null,
@@ -663,11 +725,12 @@ function legCues(
     // An overseas-scale leg is cued where its drawn part really crosses the
     // frame (its flight may land on the "wrong" side, Narita east of Tokyo);
     // a domestic one at the edge toward its far end, as before.
-    const skip = skips.get(day.day) ?? new Set<number>();
-    const crossing = distant(end)
-      ? legCrossing(day.points.map(project), skip, day.role, width, height, 14, taken)
-      : null;
-    return crossing ?? edgeCue(project(end), day.role, width, height, 14, taken);
+    const track = tracks.get(day.day);
+    const crossing =
+      distant(end) && track
+        ? legCrossing(track.pts, track.skip, day.role, width, height, 14, taken, track.hidden)
+        : null;
+    return crossing ?? edgeCue(toward(end), day.role, width, height, 14, taken);
   };
   for (const day of days) {
     if (day.role === "middle") continue;
@@ -681,6 +744,53 @@ function legCues(
     cues.push({ day: day.day, role: day.role, cue, text });
   }
   return cues;
+}
+
+/** Long hops sampled along their great circles, cached per day's points (not per frame). */
+const curvedCache = new WeakMap<readonly Point[], { points: Point[]; hop: number[] }>();
+
+/**
+ * A day's points with every long hop (≥ LONG_HOP_KM) densified along its great
+ * circle, and for each resulting hop k the original hop it belongs to.
+ */
+export function curvedRoute(points: readonly Point[]): { points: Point[]; hop: number[] } {
+  const cached = curvedCache.get(points);
+  if (cached) return cached;
+  const out: Point[] = points.length > 0 ? [points[0]] : [];
+  const hop: number[] = [];
+  for (let i = 0; i + 1 < points.length; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    const mid = kmBetween(a, b) >= LONG_HOP_KM ? greatCircleBetween(a, b) : [];
+    for (const p of [...mid, b]) {
+      out.push(p);
+      hop.push(i);
+    }
+  }
+  const result = { points: out, hop };
+  curvedCache.set(points, result);
+  return result;
+}
+
+const curveOf = (a: Point, b: Point) =>
+  kmBetween(a, b) >= LONG_HOP_KM ? greatCircleBetween(a, b) : [];
+
+/**
+ * SVG path through screen points (as pathOf): the pen lifts over the hops in
+ * `gaps`, and points that don't show (the far side of a globe) are left out.
+ */
+function pathThrough(
+  pts: readonly { x: number; y: number }[],
+  gaps: (i: number) => boolean,
+  show: (i: number) => boolean
+): string {
+  const parts: string[] = [];
+  for (let i = 0; i < pts.length; i++) {
+    if (!show(i)) continue;
+    const pen = i === 0 || gaps(i - 1) || !show(i - 1) ? "M" : "L";
+    parts.push(`${pen}${pts[i].x.toFixed(1)} ${pts[i].y.toFixed(1)}`);
+  }
+  return parts.join(" ");
 }
 
 /** The non-district reference nearest the median of `points` (within 30 km), if any. */
@@ -749,6 +859,30 @@ const STROKE: Record<RouteDay["role"], { color: string; width: number; dash?: st
   middle: { color: "var(--health)", width: 2 },
 };
 
+/**
+ * Where a far end lies on screen, for an edge cue toward it. On the far side
+ * of a globe its projection means nothing, so the cue points along the great
+ * circle from the camera's centre toward it instead: the first point on that
+ * way that faces the camera, pushed far out along the same ray.
+ */
+function towardOnScreen(
+  end: Point,
+  project: (p: Point) => { x: number; y: number },
+  live: { visible: (p: Point) => boolean; center: Point } | null,
+  width: number,
+  height: number
+): { x: number; y: number } {
+  if (!live || live.visible(end)) return project(end);
+  for (const f of [0.5, 0.25, 0.12, 0.06, 0.03]) {
+    const q = greatCirclePoint(live.center, end, f);
+    if (!live.visible(q)) continue;
+    const s = project(q);
+    const c = { x: width / 2, y: height / 2 };
+    return { x: c.x + (s.x - c.x) * 1e3, y: c.y + (s.y - c.y) * 1e3 };
+  }
+  return project(end);
+}
+
 export interface RouteLayoutInput {
   days: RouteDay[];
   labels: SketchLabel[];
@@ -774,6 +908,13 @@ export interface RouteLayoutInput {
    * focused frame and for a live map moved off its initial whole-trip frame.
    */
   clip: boolean;
+  /**
+   * A live map's camera beyond its projection: which points face it (the far
+   * side of a globe doesn't) and its centre. With it, long hops are drawn
+   * along their great circles and a run of flights with both ends in view is
+   * drawn whole instead of cut.
+   */
+  live?: { visible: (p: Point) => boolean; center: Point } | null;
 }
 
 /**
@@ -796,18 +937,54 @@ export function layoutRouteSketch({
   reserveCredit,
   reserveMapChrome,
   clip,
+  live = null,
 }: RouteLayoutInput) {
+  const visible = live?.visible ?? (() => true);
   // A flight that passes over a cut view is left undrawn (see passOvers).
   const skips = new Map(
-    clip ? days.map((d) => [d.day, passOvers(d.points, project, width, height)]) : []
+    clip
+      ? days.map((d) => [
+          d.day,
+          passOvers(
+            d.points,
+            project,
+            width,
+            height,
+            live ? { curve: curveOf, visible, keepInView: true } : {}
+          ),
+        ])
+      : []
   );
+  // Each day as drawn: on a live map with its long hops along great circles,
+  // hops of a skipped flight lifted, and points on the far side of a globe
+  // left out (a hop touching one is hidden).
+  const tracks = new Map<string, Track>();
+  const paths = new Map<string, string>();
+  for (const day of days) {
+    const route = live ? curvedRoute(day.points) : null;
+    const geo = route?.points ?? day.points;
+    const hopOf = (k: number) => (route ? route.hop[k] : k);
+    const pts = geo.map(project);
+    const shown = live ? geo.map(visible) : null;
+    const show = (i: number) => !shown || shown[i];
+    const flight = skips.get(day.day);
+    const skip = new Set<number>();
+    const hidden = new Set<number>();
+    for (let k = 0; k + 1 < pts.length; k++) {
+      if (flight?.has(hopOf(k))) skip.add(k);
+      if (!show(k) || !show(k + 1)) hidden.add(k);
+    }
+    tracks.set(day.day, { pts, skip, hidden });
+    paths.set(
+      day.day,
+      pathThrough(pts, (k) => skip.has(k), show)
+    );
+  }
   // Route polylines in screen space: labels are placed off them, not just off
   // each other, so no route line strikes through a name.
-  const segments: Segment[] = days.flatMap((day) => {
-    const pts = day.points.map(project);
-    const skip = skips.get(day.day);
-    return pts.slice(1).flatMap((b, i) => (skip?.has(i) ? [] : [[pts[i], b] as Segment]));
-  });
+  const segments: Segment[] = [...tracks.values()].flatMap(({ pts, skip, hidden }) =>
+    pts.slice(1).flatMap((b, i) => (skip.has(i) || hidden.has(i) ? [] : [[pts[i], b] as Segment]))
+  );
   const fitCenter = {
     lat: (Math.min(...fit.map((p) => p.lat)) + Math.max(...fit.map((p) => p.lat))) / 2,
     lon: (Math.min(...fit.map((p) => p.lon)) + Math.max(...fit.map((p) => p.lon))) / 2,
@@ -817,7 +994,7 @@ export function layoutRouteSketch({
   const hitsLabel = (r: Rect, own?: Rect) => placed.some((p) => p !== own && overlaps(p, r, 3));
   const routeHits = (r: Rect) => segments.reduce((n, sg) => n + (crosses(sg, r) ? 1 : 0), 0);
 
-  const markers = placeMarkers(labels, project, clip ? { width, height } : null);
+  const markers = placeMarkers(labels, project, clip ? { width, height } : null, visible);
   // Marker discs and the highlight callout are obstacles for every label.
   const discs = markers.map((m) => discRect(m.x, m.y));
   placed.push(...discs);
@@ -827,7 +1004,7 @@ export function layoutRouteSketch({
 
   // The hero walk's callout, placed before the edge cues so their names keep
   // clear of it; a view that cut the walk off drops it.
-  const hlAt = highlight ? project(highlight) : null;
+  const hlAt = highlight && visible(highlight) ? project(highlight) : null;
   const hl =
     hlAt && (!clip || (hlAt.x >= 8 && hlAt.x <= width - 8 && hlAt.y >= 8 && hlAt.y <= height - 8))
       ? hlAt
@@ -889,10 +1066,10 @@ export function layoutRouteSketch({
   const cues = clip
     ? legCues(
         days,
-        project,
+        tracks,
+        (end) => towardOnScreen(end, project, live, width, height),
         width,
         height,
-        skips,
         distant,
         (role, end) => {
           const name = legEndName(end, labels, references);
@@ -949,7 +1126,7 @@ export function layoutRouteSketch({
   const drawn = new Set(markerText.map((m) => m.label.key));
 
   const refs = showRefs ? [...hubRefs, ...placeRefs(references.filter((r) => r !== hub))] : [];
-  return { skips, markers, markerText, drawn, hl, callout, cues, refs };
+  return { skips, paths, markers, markerText, drawn, hl, callout, cues, refs };
 }
 
 /**
@@ -1009,7 +1186,7 @@ export function TripRouteSketch({
   // reference cities are only the fallback's geography.
   const showRefs = basemap.state === "off" || basemap.state === "error";
   const showGrid = basemap.state !== "loaded";
-  const { skips, markers, markerText, drawn, hl, callout, cues, refs } = layoutRouteSketch({
+  const { paths, markers, markerText, drawn, hl, callout, cues, refs } = layoutRouteSketch({
     days,
     labels,
     references,
@@ -1025,8 +1202,8 @@ export function TripRouteSketch({
     reserveCredit: basemap.state === "pending" || basemap.state === "loaded",
     reserveMapChrome: basemap.state === "pending" || basemap.state === "loaded",
     clip: focused || (live?.moved ?? false),
+    live: live ? { visible: live.visible, center: live.center } : null,
   });
-  const project = live?.project ?? frame.project;
 
   return (
     <div
@@ -1069,7 +1246,7 @@ export function TripRouteSketch({
             <path
               key={day.day}
               data-day={day.day}
-              d={pathOf(day.points, project, skips.get(day.day))}
+              d={paths.get(day.day)}
               fill="none"
               stroke={s.color}
               strokeWidth={s.width}
