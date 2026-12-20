@@ -8,6 +8,7 @@ export interface DueIssue {
   dueDate: string;
   state: string;
   overdue: boolean;
+  labels?: string[];
 }
 
 const LINEAR_URL = "https://api.linear.app/graphql";
@@ -15,7 +16,7 @@ const LOOKAHEAD_DAYS = 7;
 
 const QUERY = `query($filter: IssueFilter) {
   viewer { assignedIssues(filter: $filter, first: 30, orderBy: updatedAt) {
-    nodes { identifier title dueDate state { name } }
+    nodes { identifier title dueDate state { name } labels { nodes { name } } }
   } }
 }`;
 
@@ -28,6 +29,7 @@ interface LinearResponse {
           title: string;
           dueDate: string | null;
           state: { name: string };
+          labels?: { nodes: { name: string }[] };
         }[];
       };
     };
@@ -65,6 +67,7 @@ export async function fetchDueIssues(
       dueDate: n.dueDate as string,
       state: n.state.name,
       overdue: (n.dueDate as string) < today,
+      labels: (n.labels?.nodes ?? []).map((l) => l.name),
     }))
     .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
 }

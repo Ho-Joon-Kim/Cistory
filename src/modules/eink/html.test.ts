@@ -58,4 +58,23 @@ describe("renderDashboardHtml", () => {
       expect(html).toContain("오늘의 할 일");
     }
   });
+
+  it("shows up to two label chips plus a +N and an overflow count for many to-dos", () => {
+    const issues = Array.from({ length: 14 }, (_, k) => ({
+      identifier: `A-${k}`,
+      title: `t${k}`,
+      dueDate: "2026-12-20",
+      state: "Todo",
+      overdue: false,
+      labels: k === 0 ? ["a", "b", "c", "d"] : [],
+    }));
+    const data: DashboardData = { ...base, issues: { state: "ok", value: issues } };
+    const html = renderDashboardHtml(data, "week");
+    expect(html).toContain(
+      '<span class="lb">a</span><span class="lb">b</span><span class="lb">+2</span>'
+    );
+    expect(html).not.toContain(">c</span>");
+    expect(html).toContain("외 6개");
+    expect(renderDashboardHtml(data, "month")).toContain("외 5개");
+  });
 });

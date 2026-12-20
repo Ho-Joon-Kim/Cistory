@@ -132,9 +132,15 @@ function issueRow(i: DueIssue, today: string): string {
     : i.dueDate === today
       ? "오늘"
       : i.dueDate.slice(5).replace("-", "/");
+  const labels = i.labels ?? [];
+  const chips =
+    labels
+      .slice(0, 2)
+      .map((l) => `<span class="lb">${esc(l)}</span>`)
+      .join("") + (labels.length > 2 ? `<span class="lb">+${labels.length - 2}</span>` : "");
   return `<li class="${i.overdue ? "late" : ""}"><span class="t">${esc(label)}</span><span class="n">${esc(
     i.title
-  )}</span></li>`;
+  )}</span>${chips}</li>`;
 }
 
 function todoPanel(data: DashboardData, limit: number): string {
@@ -150,7 +156,12 @@ function todoPanel(data: DashboardData, limit: number): string {
       : "";
   const urgentShown = urgent.slice(0, limit);
   const laterShown = later.slice(0, Math.max(0, limit - urgentShown.length));
-  return block("오늘·지연", urgentShown) + block("이번 주", laterShown);
+  const hidden = list.length - urgentShown.length - laterShown.length;
+  return (
+    block("오늘·지연", urgentShown) +
+    block("이번 주", laterShown) +
+    (hidden > 0 ? `<p class="more">외 ${hidden}개</p>` : "")
+  );
 }
 
 function todayEvents(data: DashboardData): string {
@@ -181,6 +192,7 @@ li{display:flex;gap:16px;font-size:32px;line-height:1.3;padding:7px 0;border-bot
 li .t{min-width:112px;font-weight:700;font-variant-numeric:tabular-nums}
 li .n{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 li.late .t{background:#000;color:#fff;padding:0 8px;min-width:0}
+.lb{flex:none;font-size:20px;font-weight:700;border:2px solid #000;border-radius:4px;padding:0 8px;line-height:1.4;align-self:center;white-space:nowrap}
 .empty{font-size:30px;color:#555;padding:6px 0}
 .more{font-size:22px;color:#444;font-weight:700}
 .mgrid{flex:1;min-height:0;display:grid;grid-template-columns:repeat(7,1fr);grid-template-rows:36px repeat(6,1fr);border:3px solid #000}
