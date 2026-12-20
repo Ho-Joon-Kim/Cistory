@@ -119,3 +119,136 @@ describe("the route sketch laid out for a live map's camera", () => {
     }
   });
 });
+
+/**
+ * A globe camera seen from far away: an orthographic view of the sphere at a
+ * centre, `radius` px across, and which points face it.
+ */
+function globe(center: { lat: number; lon: number }, radius: number, height: number) {
+  const rad = Math.PI / 180;
+  const f0 = center.lat * rad;
+  const project = (p: { lat: number; lon: number }) => {
+    const f = p.lat * rad;
+    const dl = (p.lon - center.lon) * rad;
+    return {
+      x: WIDTH / 2 + radius * Math.cos(f) * Math.sin(dl),
+      y:
+        height / 2 -
+        radius * (Math.cos(f0) * Math.sin(f) - Math.sin(f0) * Math.cos(f) * Math.cos(dl)),
+    };
+  };
+  const visible = (p: { lat: number; lon: number }) => {
+    const f = p.lat * rad;
+    const dl = (p.lon - center.lon) * rad;
+    return Math.sin(f0) * Math.sin(f) + Math.cos(f0) * Math.cos(f) * Math.cos(dl) > 0;
+  };
+  return { project, live: { visible, center } };
+}
+
+/** Screen points of an SVG path's commands. */
+function pathPoints(d: string | undefined) {
+  return [...(d ?? "").matchAll(/([ML])([\d.-]+) ([\d.-]+)/g)].map((m) => ({
+    pen: m[1],
+    x: Number(m[2]),
+    y: Number(m[3]),
+  }));
+}
+
+describe("the route sketch on a live globe, from world view to the street", () => {
+  const { detail, route } = japanTrip();
+  const days = routeByDay(route.points, detail.trip.startDate, detail.trip.endDate);
+  const labels = mapLabels(detail);
+  const focus = sketchFocus(days, detail.visits, labels) ?? [];
+  const height = 400;
+  const base = {
+    days,
+    labels,
+    references: REFERENCE_CITIES,
+    highlight: null,
+    fit: focus,
+    focused: true,
+    width: WIDTH,
+    height,
+    showRefs: false,
+    reserveCredit: true,
+    reserveMapChrome: true,
+    clip: true,
+  };
+  const legs = days.filter((d) => d.role !== "middle");
+  const outside = (p: { x: number; y: number }) =>
+    p.x < 0 || p.x > WIDTH || p.y < 0 || p.y > height;
+
+  it("draws both flights whole, curved along their great circles, at world view", () => {
+    const { project, live } = globe({ lat: 36, lon: 133 }, 150, height);
+    const layout = layoutRouteSketch({ ...base, project, live });
+    expect(legs).toHaveLength(2);
+    for (const day of legs) {
+      expect(layout.skips.get(day.day)?.size).toBe(0);
+      const pts = pathPoints(layout.paths.get(day.day));
+      // One unbroken line, with more points than the day has (the curves).
+      expect(pts.filter((p) => p.pen === "M")).toHaveLength(1);
+      expect(pts.length).toBeGreaterThan(day.points.length);
+    }
+    expect(layout.cues).toEqual([]);
+  });
+
+  it("drops points and markers on the far side of the globe", () => {
+    // Centred over the Horn of Africa: Korea, at the limb, still faces the
+    // camera, Tokyo is round the back.
+    const { project, live } = globe({ lat: 10, lon: 35 }, 150, height);
+    const layout = layoutRouteSketch({ ...base, project, live });
+    let drawn = 0;
+    for (const day of days) {
+      for (const p of pathPoints(layout.paths.get(day.day))) {
+        drawn++;
+        // Every drawn point lies on the visible disc's near side.
+        expect(Math.hypot(p.x - WIDTH / 2, p.y - height / 2)).toBeLessThanOrEqual(150.1);
+      }
+    }
+    expect(drawn).toBeGreaterThan(0);
+    // Some of the trip's points are round the back; none of them is drawn.
+    const hidden = days.flatMap((d) => d.points).filter((p) => !live.visible(p));
+    expect(hidden.length).toBeGreaterThan(0);
+    expect(layout.markers.every((m) => live.visible(m.label))).toBe(true);
+    for (const { cue } of layout.cues) {
+      expect(Number.isFinite(cue.x) && Number.isFinite(cue.y)).toBe(true);
+    }
+  });
+
+  it("at a regional zoom with Korea off-view cues both legs, with the distance", () => {
+    const center = { lat: 35.6, lon: 139.6 };
+    const project = camera(center, 6, height);
+    const layout = layoutRouteSketch({
+      ...base,
+      project,
+      live: { visible: () => true, center },
+    });
+    expect(layout.cues.map((c) => c.role).sort()).toEqual(["back", "out"]);
+    for (const { text } of layout.cues) expect(text?.value).toMatch(/km$/);
+  });
+
+  it("never draws a flight across the view with both ends outside it, at any zoom", () => {
+    const center = { lat: 35.68, lon: 139.77 };
+    for (const zoom of [1, 3, 5, 7, 9, 12, 15]) {
+      const project = camera(center, zoom, height);
+      const layout = layoutRouteSketch({
+        ...base,
+        project,
+        live: { visible: () => true, center },
+      });
+      for (const day of days) {
+        const pts = pathPoints(layout.paths.get(day.day));
+        for (let i = 1; i < pts.length; i++) {
+          if (pts[i].pen !== "L") continue;
+          const a = pts[i - 1];
+          const b = pts[i];
+          // A drawn piece through the view has an end in it: a flight is
+          // drawn in ≤50 km steps, and a cut one is not drawn at all.
+          const through = crosses([a, b], { x: 0, y: 0, w: WIDTH, h: height });
+          const span = Math.hypot(b.x - a.x, b.y - a.y);
+          expect(through && outside(a) && outside(b) && span > Math.max(WIDTH, height)).toBe(false);
+        }
+      }
+    }
+  });
+});

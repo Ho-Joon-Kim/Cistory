@@ -3,7 +3,7 @@
 import { Minus, Plus, RotateCcw } from "lucide-react";
 import type { Map as MapboxMap } from "mapbox-gl";
 import { useTheme } from "next-themes";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MapRef } from "react-map-gl/mapbox";
 import { default as MapGL } from "react-map-gl/mapbox";
 import {
@@ -16,26 +16,30 @@ import {
 import { MAPBOX_PRIVACY_OPTIONS } from "@/lib/mapbox-options";
 import { cn } from "@/lib/utils";
 import { cameraDuration } from "@/modules/location/camera";
+import { centralAngle } from "../great-circle";
 import "mapbox-gl/dist/mapbox-gl.css";
 
 const MAPBOX_TOKEN = process.env.NEXT_PUBLIC_MAPBOX_TOKEN || "";
 /** Closest a trip map zooms (street level). */
 export const LIVE_MAX_ZOOM = 17;
-/** How far past the whole-trip view the map may zoom out. */
-export const LIVE_ZOOM_OUT_SLACK = 0.5;
-
-const LOCALE = {
-  ...MAP_LOCALE,
-  "ScrollZoomBlocker.CtrlMessage": "Ctrl 키를 누른 채 스크롤하면 지도를 확대하거나 축소해요",
-  "ScrollZoomBlocker.CmdMessage": "⌘ 키를 누른 채 스크롤하면 지도를 확대하거나 축소해요",
-  "TouchPanBlocker.Message": "두 손가락으로 지도를 움직여요",
-};
+/** Farthest it zooms out: the whole globe. */
+export const LIVE_MIN_ZOOM = 0;
+/**
+ * A point whose projection unprojects back further than this (as an angle on
+ * the sphere, ~25 km) is on the far side of the globe: its screen position is
+ * where the near side shows.
+ */
+const HIDDEN_ANGLE = 25 / 6371;
 
 export type LiveMapState = "pending" | "loaded" | "error";
 
 export interface LiveView {
   /** Screen position of a point in the map's current camera (container px). */
   project: (p: { lat: number; lon: number }) => { x: number; y: number };
+  /** Whether a point faces the camera (false on the far side of the globe). */
+  visible: (p: { lat: number; lon: number }) => boolean;
+  /** The camera's centre. */
+  center: { lat: number; lon: number };
   /** The camera has left the initial whole-trip frame. */
   moved: boolean;
 }
@@ -61,8 +65,10 @@ function sameView(map: MapboxMap, frame: LiveFrame): boolean {
  * and is laid out through `onView`'s projection, re-sent on every move. Only
  * the viewport's tiles are requested; the route never leaves the app.
  *
- * Gestures are cooperative (⌘/Ctrl + scroll, two fingers on touch) so the page
- * still scrolls past it; rotation and pitch are off.
+ * The map is a globe (Mapbox switches it to Mercator as it zooms in), so
+ * zooming all the way out shows the trip's flights curving over the earth.
+ * Gestures are the timeline DayMap's (Mapbox defaults: the wheel and a pinch
+ * zoom, a drag pans); rotation and pitch are off, so north stays up.
  */
 export function TripLiveMap({
   frame,
@@ -88,7 +94,7 @@ export function TripLiveMap({
   onViewRef.current = onView;
   const onStateRef = useRef(onState);
   onStateRef.current = onState;
-  const minZoom = Math.max(0, frame.zoom - LIVE_ZOOM_OUT_SLACK);
+  const minZoom = LIVE_MIN_ZOOM;
   const maxZoom = Math.max(LIVE_MAX_ZOOM, frame.zoom);
 
   const [initialViewState] = useState(() => ({
@@ -102,14 +108,16 @@ export function TripLiveMap({
     return () => onViewRef.current(null);
   }, []);
 
-  // Send the current camera's projection. Mapbox fires `move` once per
-  // rendered frame (gestures are applied in its own animation frame), and
-  // React batches the update, so the overlay is laid out for the frame the
-  // map is about to paint rather than one behind it.
-  const emit = useCallback(() => {
+  // Send the current camera's projection, at most once per animation frame
+  // (the globe's re-layout checks every point's visibility, so a burst of
+  // move events must not each lay the sketch out again).
+  const raf = useRef(0);
+  const send = useCallback(() => {
+    raf.current = 0;
     const map = mapRef.current?.getMap();
     if (!map) return;
     const isMoved = !sameView(map, frameRef.current);
+    const c = map.getCenter();
     setMoved(isMoved);
     setZoom(map.getZoom());
     onViewRef.current({
@@ -117,9 +125,32 @@ export function TripLiveMap({
         const { x, y } = map.project([p.lon, p.lat]);
         return { x, y };
       },
+      visible: (p) => {
+        const back = map.unproject(map.project([p.lon, p.lat]));
+        return centralAngle(p, { lat: back.lat, lon: back.lng }) < HIDDEN_ANGLE;
+      },
+      center: { lat: c.lat, lon: c.lng },
       moved: isMoved,
     });
   }, []);
+  const emit = useCallback(() => {
+    if (!raf.current) raf.current = requestAnimationFrame(send);
+  }, [send]);
+  useEffect(() => () => cancelAnimationFrame(raf.current), []);
+
+  // A quiet atmosphere for the globe in the page's own tones: the haze is the
+  // sunken land colour, space the page behind it, no stars.
+  const fog = useMemo(() => {
+    const p = palette ?? (typeof document === "undefined" ? null : readPalette());
+    if (!p) return undefined;
+    return {
+      color: p.sunken,
+      "high-color": p.surface,
+      "horizon-blend": 0.04,
+      "space-color": p.sunken,
+      "star-intensity": 0,
+    };
+  }, [palette]);
 
   // Calm every style the map loads (the theme swaps light ↔ dark styles).
   useEffect(() => {
@@ -182,7 +213,9 @@ export function TripLiveMap({
           attributionControl={false}
           style={{ width: "100%", height: "100%" }}
           language="ko"
-          locale={LOCALE}
+          locale={MAP_LOCALE}
+          projection="globe"
+          fog={fog}
           {...MAPBOX_PRIVACY_OPTIONS}
           minZoom={minZoom}
           maxZoom={maxZoom}
@@ -190,7 +223,6 @@ export function TripLiveMap({
           dragRotate={false}
           pitchWithRotate={false}
           touchPitch={false}
-          cooperativeGestures
           onLoad={(e) => {
             const map = e.target;
             calmStyle(map, readPalette());
