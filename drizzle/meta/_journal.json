@@ -365,6 +365,13 @@
       "when": 1796566161866,
       "tag": "0051_foreign_currency_transactions",
       "breakpoints": true
+    },
+    {
+      "idx": 52,
+      "version": "7",
+      "when": 1797768951544,
+      "tag": "0052_eink_api_key",
+      "breakpoints": true
     }
   ]
 }

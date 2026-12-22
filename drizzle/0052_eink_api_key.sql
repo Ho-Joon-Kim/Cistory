@@ -1,0 +1,1 @@
+ALTER TABLE "users" ADD COLUMN "eink_api_key" text;
