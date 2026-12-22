@@ -77,6 +77,11 @@ WORKDIR /app
 # expressions like "0 1 * * *" (they'd fire at 10:00 KST, not 01:00).
 RUN apk add --no-cache tzdata
 
+# Headless Chromium + Korean fonts render the e-ink dashboard PNG
+# (src/modules/eink/png.ts, /api/eink/dashboard.png).
+RUN apk add --no-cache chromium font-noto-cjk
+ENV CHROMIUM_PATH=/usr/bin/chromium
+
 ENV NODE_ENV=production
 ENV TZ=Asia/Seoul
 

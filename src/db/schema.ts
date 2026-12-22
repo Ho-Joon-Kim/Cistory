@@ -48,6 +48,7 @@ export const users = pgTable(
     // POST /api/health-import), used to backfill sleep/exercise that Google's
     // cloud sync doesn't carry.
     healthImportApiKey: text("health_import_api_key"),
+    einkApiKey: text("eink_api_key"),
     // DEPRECATED: WakaTime now rejects API keys for reads ("API Keys are only for
     // plugins, use your personal oauth token"). Kept only so the settings card can
     // prompt the user to reconnect via OAuth (wakatime_connections); never used

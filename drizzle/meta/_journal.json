@@ -369,8 +369,15 @@
     {
       "idx": 52,
       "version": "7",
-      "when": 1797906623071,
-      "tag": "0052_ai_model_state",
+      "when": 1797768951544,
+      "tag": "0052_eink_api_key",
+      "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "7",
+      "when": 1797907355701,
+      "tag": "0053_ai_model_state",
       "breakpoints": true
     }
   ]

@@ -309,6 +309,62 @@ export function useHealthImportKey(hasKey: boolean) {
   };
 }
 
+export function useEinkKey(hasKey: boolean) {
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [isRevoking, setIsRevoking] = useState(false);
+  const [newKey, setNewKey] = useState<string | null>(null);
+  const [hasEinkKey, setHasEinkKey] = useState(hasKey);
+  const prevHasKey = useRef(hasKey);
+
+  useEffect(() => {
+    if (prevHasKey.current !== hasKey) {
+      setHasEinkKey(hasKey);
+      prevHasKey.current = hasKey;
+    }
+  }, [hasKey]);
+
+  const generate = useCallback(async () => {
+    setIsGenerating(true);
+    try {
+      const response = await fetch("/api/settings/eink-key", { method: "POST" });
+      if (!response.ok) throw new Error("API 키를 생성하지 못했어요.");
+      const data = (await response.json()) as { apiKey: string };
+      setNewKey(data.apiKey);
+      setHasEinkKey(true);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      setIsGenerating(false);
+    }
+  }, []);
+
+  const revoke = useCallback(async () => {
+    setIsRevoking(true);
+    try {
+      const response = await fetch("/api/settings/eink-key", { method: "DELETE" });
+      if (!response.ok) throw new Error("API 키를 삭제하지 못했어요.");
+      setNewKey(null);
+      setHasEinkKey(false);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      setIsRevoking(false);
+    }
+  }, []);
+
+  return {
+    hasEinkKey,
+    newKey,
+    isGenerating,
+    isRevoking,
+    generate,
+    revoke,
+    clearNewKey: () => setNewKey(null),
+  };
+}
+
 export function useTossKey(hasKey: boolean) {
   const [isGenerating, setIsGenerating] = useState(false);
   const [isRevoking, setIsRevoking] = useState(false);

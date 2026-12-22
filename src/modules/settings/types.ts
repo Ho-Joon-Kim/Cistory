@@ -33,6 +33,7 @@ export interface UserSettings {
   healthEcgGranted: boolean;
   healthIrnGranted: boolean;
   hasHealthImportKey: boolean;
+  hasEinkKey: boolean;
 }
 
 export const DEFAULT_USER_SETTINGS: UserSettings = {
@@ -58,6 +59,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   healthEcgGranted: false,
   healthIrnGranted: false,
   hasHealthImportKey: false,
+  hasEinkKey: false,
 };
 
 /** GET /api/settings/location-summary. */

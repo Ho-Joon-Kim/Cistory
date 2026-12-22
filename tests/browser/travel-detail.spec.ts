@@ -109,6 +109,14 @@ test("an overseas trip frames the destination, names it, and keeps a long itiner
   });
   expect(slashes).toEqual([]);
 
+  // The browser server has no Mapbox token: the sketch draws without a
+  // basemap (and asks Mapbox for nothing), exactly as before one existed.
+  await expect(sketch.locator("xpath=..")).toHaveAttribute("data-basemap", "off");
+  await expect(page.locator('img[src*="api.mapbox.com"]')).toHaveCount(0);
+  // Without a map the SVG draws the routes itself (a live map draws them as
+  // its own layers), and no zoomed-in route detail is asked for.
+  await expect(sketch).toHaveAttribute("data-route-layer", "svg");
+
   // Japanese reference cities give the bare lines a place, and the clipped
   // flights say where they lead and how far.
   await expect(sketch.locator("g[data-ref]")).not.toHaveCount(0);
@@ -146,15 +154,26 @@ test("an overseas trip frames the destination, names it, and keeps a long itiner
   });
 
   const aside = page.getByTestId("trip-aside");
+  const figure = page.getByTestId("trip-route-figure");
+  // The column never scrolls on its own: no scrollbar between the map and the
+  // itinerary, and no inner scroll for the map's gestures to fight.
+  const innerScroll = await aside.evaluate((el) => ({
+    overflowY: getComputedStyle(el).overflowY,
+    extra: el.scrollHeight - el.clientHeight,
+  }));
+  expect(innerScroll).toEqual({ overflowY: "visible", extra: 0 });
   if (testInfo.project.name === "desktop") {
-    // The sketch and spending stay beside the itinerary while it scrolls…
-    // Put the Yokohama day's heading at 30% of the viewport: past the aside's
-    // own top, short of the grid's end.
+    // The sketch and its legend fit the viewport…
+    const box = await figure.boundingBox();
+    expect((box?.height ?? Infinity) + 48).toBeLessThanOrEqual(page.viewportSize()?.height ?? 0);
+    // …and stay beside the itinerary while it scrolls. Put the Yokohama day's
+    // heading at 30% of the viewport: past the column's own top, short of the
+    // grid's end.
     await page.evaluate(() => {
       const day = document.querySelector('div[data-day="2026-11-28"]');
       if (day) window.scrollBy(0, day.getBoundingClientRect().top - window.innerHeight * 0.3);
     });
-    await expect.poll(async () => Math.round((await aside.boundingBox())?.y ?? -1)).toBe(24);
+    await expect.poll(async () => Math.round((await figure.boundingBox())?.y ?? -1)).toBe(24);
     await expect(sketch).toBeInViewport();
     // …and bring the day in view forward.
     await expect
@@ -173,7 +192,7 @@ test("an overseas trip frames the destination, names it, and keeps a long itiner
       path: testInfo.outputPath(`travel-overseas-${testInfo.project.name}-scrolled.png`),
     });
   } else {
-    expect(await aside.evaluate((el) => getComputedStyle(el).position)).toBe("static");
+    expect(await figure.evaluate((el) => getComputedStyle(el).position)).toBe("static");
   }
   expect(errors).toEqual([]);
 });

@@ -7,8 +7,10 @@ import {
   useCallback,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import {
   CountUp,
@@ -1254,6 +1256,42 @@ function RoutineDisclosure({ detail, hero }: { detail: TravelTripDetail; hero: H
 
 // ── page body ───────────────────────────────────────────────────────────────
 
+/** Tallest the route sketch gets (and its height on phones and before hydration). */
+const SKETCH_MAX_PX = 680;
+const SKETCH_MIN_PX = 360;
+/**
+ * Room the sticky sketch leaves for the rest of its column: the 24 px top and
+ * bottom offsets plus the legend under it (two lines at most).
+ */
+const STICKY_CHROME_PX = 48 + 52;
+const LG = "(min-width: 1024px)";
+
+function subscribeViewport(cb: () => void) {
+  window.addEventListener("resize", cb);
+  const mql = window.matchMedia(LG);
+  mql.addEventListener("change", cb);
+  return () => {
+    window.removeEventListener("resize", cb);
+    mql.removeEventListener("change", cb);
+  };
+}
+
+/**
+ * The route sketch's height cap: on desktop, where it sticks beside the
+ * itinerary, it fits the viewport with its legend, so the sticky part never
+ * needs a scroll of its own; elsewhere the usual cap.
+ */
+function useSketchMaxHeight(): number {
+  return useSyncExternalStore(
+    subscribeViewport,
+    () =>
+      window.matchMedia(LG).matches
+        ? Math.max(SKETCH_MIN_PX, Math.min(SKETCH_MAX_PX, window.innerHeight - STICKY_CHROME_PX))
+        : SKETCH_MAX_PX,
+    () => SKETCH_MAX_PX
+  );
+}
+
 export function TravelDetailView({
   detail,
   route,
@@ -1270,20 +1308,33 @@ export function TravelDetailView({
 }) {
   const itinerary = buildItinerary(detail);
   const hero = pickHeroDay(detail, itinerary.runs);
-  const routeDays = routeByDay(route.points, detail.trip.startDate, detail.trip.endDate);
-  const labels = mapLabels(detail);
-  const focus = sketchFocus(routeDays, detail.visits, labels);
+  // Memoised: the itinerary's day in view re-renders this on scroll, and the
+  // route map lays itself out again only when its inputs really change.
+  const routeDays = useMemo(
+    () => routeByDay(route.points, detail.trip.startDate, detail.trip.endDate),
+    [route.points, detail.trip.startDate, detail.trip.endDate]
+  );
+  const labels = useMemo(() => mapLabels(detail), [detail]);
+  const focus = useMemo(
+    () => sketchFocus(routeDays, detail.visits, labels),
+    [routeDays, detail.visits, labels]
+  );
   const [dayInView, setDayInView] = useState<string | null>(null);
+  const sketchMax = useSketchMaxHeight();
   const run = hero?.run;
   const walkCenter = run ? walkFrame(run.stops, []).center : null;
-  const highlight =
-    run && hero && walkCenter
-      ? {
-          ...walkCenter,
-          title: run.label,
-          sub: `${formatDurationMinutes(run.minutes)} · ${formatCount(hero.steps)}걸음`,
-        }
-      : null;
+  const walkLat = walkCenter?.lat ?? null;
+  const walkLon = walkCenter?.lon ?? null;
+  const highlightTitle = run?.label ?? null;
+  const highlightSub =
+    run && hero ? `${formatDurationMinutes(run.minutes)} · ${formatCount(hero.steps)}걸음` : null;
+  const highlight = useMemo(
+    () =>
+      walkLat !== null && walkLon !== null && highlightTitle !== null && highlightSub !== null
+        ? { lat: walkLat, lon: walkLon, title: highlightTitle, sub: highlightSub }
+        : null,
+    [walkLat, walkLon, highlightTitle, highlightSub]
+  );
   const out = routeDays.find((d) => d.role === "out");
   const back = routeDays.find((d) => d.role === "back");
   const middle = routeDays.filter((d) => d.role === "middle");
@@ -1307,61 +1358,71 @@ export function TravelDetailView({
         )}
         style={enter(2).style}
       >
-        {/* On desktop the sketch and spending stay in view beside the (long)
-            itinerary; a column taller than the viewport scrolls on its own. */}
+        {/* On desktop the column runs the itinerary's full height: the sketch
+            (sized to fit the viewport) sticks beside it, and spending waits at
+            the column's foot, flowing with the page. Nothing in the column
+            scrolls on its own, so no scrollbar splits the two columns and the
+            map's gestures never compete with an inner scroll. */}
         <div
           data-testid="trip-aside"
-          className="flex min-w-0 flex-col gap-3 lg:sticky lg:top-6 lg:col-span-5 lg:max-h-[calc(100dvh-48px)] lg:gap-14 lg:overflow-y-auto lg:overscroll-contain lg:[scrollbar-width:thin]"
+          className="flex min-w-0 flex-col gap-3 lg:col-span-5 lg:gap-14 lg:self-stretch"
         >
-          <figure className="m-0 flex flex-col gap-2.5">
-            <TripRouteSketch
-              days={routeDays}
-              labels={labels}
-              references={REFERENCE_CITIES}
-              highlight={highlight}
-              focus={focus}
-              activeDay={dayInView}
-              ariaLabel={`여행 경로 지도: ${detail.trip.name}`}
-            />
-            <figcaption className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-ink-2">
-              {out ? (
-                <span className="inline-flex items-center gap-1.5">
-                  <svg aria-hidden="true" width="18" height="4">
-                    <line x1="0" y1="2" x2="18" y2="2" stroke="var(--place)" strokeWidth="2.5" />
-                  </svg>
-                  가는 길 {dayHead(out.day).replace(/ \(.\)$/, "")}
-                  {outRail ? ` · ${outRail}` : ""}
-                </span>
-              ) : null}
-              {back ? (
-                <span className="inline-flex items-center gap-1.5">
-                  <svg aria-hidden="true" width="18" height="4">
-                    <line
-                      x1="0"
-                      y1="2"
-                      x2="18"
-                      y2="2"
-                      stroke="var(--ink2)"
-                      strokeWidth="2"
-                      strokeDasharray="5 4"
-                    />
-                  </svg>
-                  오는 길 {dayHead(back.day).replace(/ \(.\)$/, "")}
-                  {backRail ? ` · ${backRail}` : ""}
-                </span>
-              ) : null}
-              {middle.length > 0 ? (
-                <span className="inline-flex items-center gap-1.5">
-                  <svg aria-hidden="true" width="18" height="4">
-                    <line x1="0" y1="2" x2="18" y2="2" stroke="var(--health)" strokeWidth="2" />
-                  </svg>
-                  {middle.length === 1
-                    ? dayHead(middle[0].day).replace(/ \(.\)$/, "")
-                    : `${dayHead(middle[0].day).replace(/ \(.\)$/, "")}–${Number(middle.at(-1)?.day.slice(8))}일`}
-                </span>
-              ) : null}
-            </figcaption>
-          </figure>
+          <div className="min-w-0 lg:flex-1">
+            <figure
+              data-testid="trip-route-figure"
+              className="m-0 flex flex-col gap-2.5 lg:sticky lg:top-6"
+            >
+              <TripRouteSketch
+                maxHeight={sketchMax}
+                days={routeDays}
+                labels={labels}
+                references={REFERENCE_CITIES}
+                highlight={highlight}
+                focus={focus}
+                activeDay={dayInView}
+                tripId={detail.trip.id}
+                ariaLabel={`여행 경로 지도: ${detail.trip.name}`}
+              />
+              <figcaption className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-ink-2">
+                {out ? (
+                  <span className="inline-flex items-center gap-1.5">
+                    <svg aria-hidden="true" width="18" height="4">
+                      <line x1="0" y1="2" x2="18" y2="2" stroke="var(--place)" strokeWidth="2.5" />
+                    </svg>
+                    가는 길 {dayHead(out.day).replace(/ \(.\)$/, "")}
+                    {outRail ? ` · ${outRail}` : ""}
+                  </span>
+                ) : null}
+                {back ? (
+                  <span className="inline-flex items-center gap-1.5">
+                    <svg aria-hidden="true" width="18" height="4">
+                      <line
+                        x1="0"
+                        y1="2"
+                        x2="18"
+                        y2="2"
+                        stroke="var(--ink2)"
+                        strokeWidth="2"
+                        strokeDasharray="5 4"
+                      />
+                    </svg>
+                    오는 길 {dayHead(back.day).replace(/ \(.\)$/, "")}
+                    {backRail ? ` · ${backRail}` : ""}
+                  </span>
+                ) : null}
+                {middle.length > 0 ? (
+                  <span className="inline-flex items-center gap-1.5">
+                    <svg aria-hidden="true" width="18" height="4">
+                      <line x1="0" y1="2" x2="18" y2="2" stroke="var(--health)" strokeWidth="2" />
+                    </svg>
+                    {middle.length === 1
+                      ? dayHead(middle[0].day).replace(/ \(.\)$/, "")
+                      : `${dayHead(middle[0].day).replace(/ \(.\)$/, "")}–${Number(middle.at(-1)?.day.slice(8))}일`}
+                  </span>
+                ) : null}
+              </figcaption>
+            </figure>
+          </div>
           <div className="hidden lg:block">
             <SpendingSection detail={detail} />
           </div>

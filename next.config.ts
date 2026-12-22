@@ -25,6 +25,8 @@ const nextConfig: NextConfig = {
     "exifr",
     "heic-decode",
     "libheif-js",
+    // Headless Chromium driver for the e-ink dashboard PNG.
+    "puppeteer-core",
   ],
   outputFileTracingIncludes: {
     // The .wasm binaries are read with fs at runtime, which file tracing can't see.

@@ -20,7 +20,11 @@ export const MAX_INGESTION_BODY_BYTES = 10 * 1024; // 10KB
 const RATE_LIMIT_MAX_REQUESTS = 60;
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
 
-type ApiKeyColumn = "ownTracksApiKey" | "tossNotificationApiKey" | "healthImportApiKey";
+type ApiKeyColumn =
+  | "ownTracksApiKey"
+  | "tossNotificationApiKey"
+  | "healthImportApiKey"
+  | "einkApiKey";
 
 interface AuthedUser {
   id: string;

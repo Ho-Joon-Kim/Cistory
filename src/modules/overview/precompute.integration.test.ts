@@ -6,7 +6,6 @@ import type { Database } from "@/db";
 import * as schema from "@/db/schema";
 import { type PeriodType, periodSnapshots } from "@/db/schema";
 import { insertTestUser } from "@/db/testing/fixtures";
-import { dropTestSchema } from "@/db/testing/schema-lock";
 import {
   createDatabasePrecomputeStore,
   OVERVIEW_COMPUTE_VERSION,
@@ -54,7 +53,7 @@ describe("overview claim order against PostgreSQL", () => {
   afterAll(async () => {
     await pool?.end();
     if (admin) {
-      await dropTestSchema(admin, namespace);
+      await admin.query(`DROP SCHEMA IF EXISTS "${namespace}" CASCADE`);
       await admin.end();
     }
   });

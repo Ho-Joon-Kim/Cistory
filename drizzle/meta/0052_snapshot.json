@@ -1,5 +1,5 @@
 {
-  "id": "84d5c979-de7e-4a46-8726-01523a26e19d",
+  "id": "f4326d46-84fb-41c1-a96c-dc9d898bd5c8",
   "prevId": "e0d8cfde-d46f-4e89-9f33-f23539f8d2b9",
   "version": "7",
   "dialect": "postgresql",
@@ -78,67 +78,6 @@
           "onUpdate": "no action"
         }
       },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.ai_model_state": {
-      "name": "ai_model_state",
-      "schema": "",
-      "columns": {
-        "workload": {
-          "name": "workload",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "model": {
-          "name": "model",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "thinking_off": {
-          "name": "thinking_off",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "previous_model": {
-          "name": "previous_model",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "switched_at": {
-          "name": "switched_at",
-          "type": "timestamp",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "checked_at": {
-          "name": "checked_at",
-          "type": "timestamp",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "rejected_model": {
-          "name": "rejected_model",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_error": {
-          "name": "last_error",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},
@@ -6963,6 +6902,12 @@
         },
         "health_import_api_key": {
           "name": "health_import_api_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "eink_api_key": {
+          "name": "eink_api_key",
           "type": "text",
           "primaryKey": false,
           "notNull": false
