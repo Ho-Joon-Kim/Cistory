@@ -7,6 +7,7 @@ import type { Database } from "@/db";
 import * as schema from "@/db/schema";
 import { type PeriodDomainEnvelope, periodNarratives, periodSnapshots } from "@/db/schema";
 import { insertTestUser } from "@/db/testing/fixtures";
+import { dropTestSchema } from "@/db/testing/schema-lock";
 import { createDatabaseNarrativeStore, NARRATIVE_MAX_ATTEMPTS } from "./narrative";
 
 // claimAutoBatch is a global queue (no user filter), so it runs against a
@@ -42,7 +43,7 @@ describe("narrative regeneration against PostgreSQL", () => {
   afterAll(async () => {
     await pool?.end();
     if (admin) {
-      await admin.query(`DROP SCHEMA IF EXISTS "${namespace}" CASCADE`);
+      await dropTestSchema(admin, namespace);
       await admin.end();
     }
   });

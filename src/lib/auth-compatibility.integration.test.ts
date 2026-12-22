@@ -6,6 +6,7 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Database } from "@/db";
 import * as schema from "@/db/schema";
+import { dropTestSchema, withStableSchemas } from "@/db/testing/schema-lock";
 import { deleteAccount } from "./account-deletion";
 
 const injected = vi.hoisted(() => ({ pool: null as Pool | null, db: null as Database | null }));
@@ -68,7 +69,7 @@ describe("installed Better Auth against the 1.6 PostgreSQL schema", () => {
   afterAll(async () => {
     await pool?.end();
     if (admin) {
-      await admin.query(`DROP SCHEMA IF EXISTS "${namespace}" CASCADE`);
+      await dropTestSchema(admin, namespace);
       await admin.end();
     }
     vi.unstubAllEnvs();
@@ -76,7 +77,7 @@ describe("installed Better Auth against the 1.6 PostgreSQL schema", () => {
   });
 
   it("needs no new core columns or tables, including account.issuer", async () => {
-    const plan = await getMigrations(auth.options);
+    const plan = await withStableSchemas(admin, () => getMigrations(auth.options));
     expect(plan.toBeCreated).toEqual([]);
     expect(plan.toBeAdded).toEqual([]);
     expect(plan.unsafeChanges).toEqual([]);

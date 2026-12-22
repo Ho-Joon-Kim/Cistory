@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import type { Database } from "@/db";
 import * as schema from "@/db/schema";
 import { insertTestUser } from "@/db/testing/fixtures";
+import { dropTestSchema } from "@/db/testing/schema-lock";
 import type { ListResult } from "@/lib/adapters/google-health/interface";
 import { compactPendingSamples } from "@/modules/health/compaction";
 import { HealthSyncService, type MetricConfig } from "@/modules/health/service";
@@ -67,7 +68,7 @@ describe("data collection status and recovery against PostgreSQL", () => {
   afterAll(async () => {
     await pool?.end();
     if (admin) {
-      await admin.query(`DROP SCHEMA IF EXISTS "${namespace}" CASCADE`);
+      await dropTestSchema(admin, namespace);
       await admin.end();
     }
   });
