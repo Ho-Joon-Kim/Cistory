@@ -7,15 +7,17 @@
 import { and, eq, lt, sql } from "drizzle-orm";
 import type { Database } from "@/db";
 import { commitSummaries, commits } from "@/db/schema";
-import { CLAUDE_MODELS, createClaudeAdapter } from "@/lib/adapters/ai/claude";
+import { createClaudeAdapter } from "@/lib/adapters/ai/claude";
 import { createGitHubAdapter } from "@/lib/adapters/vcs/github";
 import { logger } from "@/lib/logger";
 import { now, parseRepoFullName, truncateDiff } from "@/lib/utils";
+import { resolveClaudeModel } from "@/modules/ai-models/resolve";
 import { analyzeRecentCommits, fetchRepoContext } from "./context";
 import {
   buildRecentContext,
   buildSummaryPrompt,
   buildSystemPrompt,
+  COMMIT_SUMMARY_OPTIONS,
   type CommitContext,
   SIMPLE_SYSTEM_PROMPT,
 } from "./prompts";
@@ -48,8 +50,9 @@ export class SummaryService {
     this.githubAccessToken = githubAccessToken;
   }
 
-  private get aiAdapter() {
-    return createClaudeAdapter(this.anthropicApiKey, CLAUDE_MODELS.COMMIT_SUMMARY);
+  private async createAi() {
+    const model = await resolveClaudeModel(this.db, "COMMIT_SUMMARY");
+    return createClaudeAdapter(this.anthropicApiKey, model);
   }
 
   private get vcsAdapter() {
@@ -143,17 +146,11 @@ export class SummaryService {
       }
 
       // AI 요약 생성
-      const summaryResult = await this.aiAdapter.generateText({
+      const ai = await this.createAi();
+      const summaryResult = await ai.generateText({
         system: systemPrompt,
         prompt: buildSummaryPrompt(commitContext, recentContext),
-        maxTokens: 300,
-        // 짧은 정형 출력이라 사고가 필요 없어 thinking을 껐다. 그 덕에
-        // maxTokens 300 전부가 응답 몫으로 남는다. effort low는 (thinking과
-        // 별개로) 추론에 쓰는 연산량 자체의 상한이다. Sonnet 5.5는
-        // `disabled`를 400으로 거부하므로 어댑터가 "off"를 `between_tools`로
-        // 번역한다(effort high 이하에서만 허용 — low라 문제없다).
-        thinking: "off",
-        effort: "low",
+        ...COMMIT_SUMMARY_OPTIONS,
       });
 
       // 빈 응답을 completed로 저장하면 그 요약은 cron의 pending/failed 재스캔

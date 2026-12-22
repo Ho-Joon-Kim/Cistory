@@ -717,6 +717,20 @@ export const fxRates = pgTable(
   (table) => [uniqueIndex("idx_fx_rates_currency_date").on(table.currency, table.date)]
 );
 
+// ============ AI Model State ============
+// 워크로드별로 일일 점검이 시험 호출까지 통과시킨 Claude 모델(modules/ai-models).
+// 사용자별 데이터가 아니다. 행이 없으면 코드의 CLAUDE_MODELS 기본값을 쓴다.
+export const aiModelState = pgTable("ai_model_state", {
+  workload: text("workload").primaryKey(), // ClaudeWorkload
+  model: text("model").notNull(),
+  thinkingOff: text("thinking_off"), // 'disabled' | 'between_tools' | null (끌 수 없음)
+  previousModel: text("previous_model"),
+  switchedAt: timestamp("switched_at"),
+  checkedAt: timestamp("checked_at").notNull(),
+  rejectedModel: text("rejected_model"), // 시험 호출에 실패한 후보 (알림 중복 방지)
+  lastError: text("last_error"),
+});
+
 // ============ Account Roles (Spending Classification) ============
 export const accountRoles = pgTable(
   "account_roles",

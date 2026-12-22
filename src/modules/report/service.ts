@@ -21,10 +21,11 @@ import {
   trips,
 } from "@/db/schema";
 import { localDaySql, numericToNumber } from "@/db/sql";
-import { CLAUDE_MODELS, createClaudeAdapter } from "@/lib/adapters/ai/claude";
+import { createClaudeAdapter } from "@/lib/adapters/ai/claude";
 import { KOREA_BOUNDS } from "@/lib/adapters/geocoding";
 import { distanceM } from "@/lib/geo";
 import { safeJsonParse, toLocalDateString } from "@/lib/utils";
+import { resolveClaudeModel } from "@/modules/ai-models/resolve";
 import {
   getFirstVisitsByMonth,
   getFirstVisitsByYear,
@@ -1465,7 +1466,8 @@ export class ReportService {
   private async _generateNarrative(prompt: string): Promise<string> {
     if (!this.anthropicApiKey) return "";
 
-    const ai = createClaudeAdapter(this.anthropicApiKey, CLAUDE_MODELS.NARRATIVE, 120_000);
+    const model = await resolveClaudeModel(this.db, "NARRATIVE");
+    const ai = createClaudeAdapter(this.anthropicApiKey, model, 120_000);
     const result = await ai.generateText({
       prompt,
       maxTokens: 8000,

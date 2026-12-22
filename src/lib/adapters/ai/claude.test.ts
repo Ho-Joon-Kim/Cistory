@@ -3,20 +3,31 @@ process.env.TZ = "Asia/Seoul";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { createMock, countTokensMock } = vi.hoisted(() => ({
+const { createMock, countTokensMock, listMock } = vi.hoisted(() => ({
   createMock: vi.fn(),
+  listMock: vi.fn(),
   countTokensMock: vi.fn(),
 }));
 
-vi.mock("@anthropic-ai/sdk", () => ({
-  default: class {
-    messages = { create: createMock, countTokens: countTokensMock };
-    constructor(_opts: unknown) {}
+vi.mock("@anthropic-ai/sdk", async (importOriginal) => ({
+  // Extends the real client so the static error classes stay available.
+  default: class extends (await importOriginal<typeof import("@anthropic-ai/sdk")>()).default {
+    // biome-ignore lint/suspicious/noExplicitAny: test double for the SDK resource
+    models = { list: listMock } as any;
+    // biome-ignore lint/suspicious/noExplicitAny: test double for the SDK resource
+    messages = { create: createMock, countTokens: countTokensMock } as any;
   },
 }));
 
+import Anthropic from "@anthropic-ai/sdk";
 import { logger } from "@/lib/logger";
-import { CLAUDE_MODELS, createClaudeAdapter } from "./claude";
+import {
+  CLAUDE_MODELS,
+  createClaudeAdapter,
+  isTransientClaudeError,
+  listClaudeModels,
+  THINKING_HEADROOM_TOKENS,
+} from "./claude";
 
 function reply(content: unknown[], stopReason = "end_turn") {
   return {
@@ -117,8 +128,9 @@ describe("ClaudeAdapter model capabilities", () => {
   it("translates thinking 'off' to between_tools on Sonnet 5.5 — it rejects disabled with a 400", async () => {
     createMock.mockResolvedValueOnce(reply([{ type: "text", text: "ok" }]));
 
-    await createClaudeAdapter("k", CLAUDE_MODELS.COMMIT_SUMMARY).generateText({
+    await createClaudeAdapter("k", "claude-sonnet-5-5").generateText({
       prompt: "p",
+      maxTokens: 300,
       thinking: "off",
       effort: "low",
     });
@@ -126,6 +138,8 @@ describe("ClaudeAdapter model capabilities", () => {
     // between_tools accepts no other field (display, budget_tokens, …).
     expect(lastRequest().thinking).toEqual({ type: "between_tools" });
     expect(lastRequest().output_config).toEqual({ effort: "low" });
+    // Thinking really is off, so the caller's limit needs no headroom.
+    expect(lastRequest().max_tokens).toBe(300);
   });
 
   it("translates thinking 'off' to disabled on Haiku 5.5", async () => {
@@ -139,22 +153,35 @@ describe("ClaudeAdapter model capabilities", () => {
     expect(lastRequest().thinking).toEqual({ type: "disabled" });
   });
 
-  it("drops thinking 'off' with a warning on Opus 5.5, which cannot turn thinking off", async () => {
-    // Opus 5.5 400s on `disabled` at every effort level. Sending it would fail
-    // the whole request; dropping it silently would hide the caller's intent.
-    const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+  it.each(["claude-sonnet-5-6", "claude-opus-5-6", "claude-opus-6"])(
+    "omits thinking 'off' on %s and adds room for the thinking it cannot stop",
+    async (model) => {
+      // These models (and any model this code has never heard of) 400 on both
+      // off-values. With thinking on, a 300-token limit could be spent before
+      // the first word of the answer.
+      createMock.mockResolvedValueOnce(reply([{ type: "text", text: "ok" }]));
+
+      await createClaudeAdapter("k", model).generateText({
+        prompt: "p",
+        maxTokens: 300,
+        thinking: "off",
+      });
+
+      expect(lastRequest()).not.toHaveProperty("thinking");
+      expect(lastRequest().max_tokens).toBe(300 + THINKING_HEADROOM_TOKENS);
+    }
+  );
+
+  it("uses the thinking value of a spec over the built-in table", async () => {
     createMock.mockResolvedValueOnce(reply([{ type: "text", text: "ok" }]));
 
-    await createClaudeAdapter("k", CLAUDE_MODELS.NARRATIVE).generateText({
-      prompt: "p",
-      thinking: "off",
-    });
+    await createClaudeAdapter("k", {
+      id: "claude-haiku-6",
+      thinkingOff: "between_tools",
+    }).generateText({ prompt: "p", thinking: "off" });
 
-    expect(lastRequest()).not.toHaveProperty("thinking");
-    expect(warnSpy).toHaveBeenCalledWith(
-      "Claude option dropped — model does not accept it",
-      expect.objectContaining({ model: CLAUDE_MODELS.NARRATIVE, option: "thinking" })
-    );
+    expect(lastRequest().model).toBe("claude-haiku-6");
+    expect(lastRequest().thinking).toEqual({ type: "between_tools" });
   });
 
   it("sends adaptive thinking and effort on every model", async () => {
@@ -188,14 +215,13 @@ describe("ClaudeAdapter model capabilities", () => {
     });
   });
 
-  it("routes countTokens through the same capability table as generateText", async () => {
+  it("routes countTokens through the same thinking translation as generateText", async () => {
     // countTokens must not become a parallel code path with its own rules: a
     // count taken with a different parameter combination than the request it
     // is sizing is a count of something the API will never be sent.
-    const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
     countTokensMock.mockResolvedValueOnce({ input_tokens: 4242 });
 
-    const tokens = await createClaudeAdapter("k", CLAUDE_MODELS.COMMIT_SUMMARY).countTokens({
+    const tokens = await createClaudeAdapter("k", "claude-sonnet-5-5").countTokens({
       prompt: "p",
       thinking: "off",
     });
@@ -208,10 +234,6 @@ describe("ClaudeAdapter model capabilities", () => {
       thinking: "off",
     });
     expect(lastCountRequest()).not.toHaveProperty("thinking");
-    expect(warnSpy).toHaveBeenCalledWith(
-      "Claude option dropped — model does not accept it",
-      expect.objectContaining({ model: CLAUDE_MODELS.NARRATIVE, option: "thinking" })
-    );
   });
 });
 
@@ -257,5 +279,63 @@ describe("ClaudeAdapter countTokens", () => {
       "Claude token counting error",
       expect.objectContaining({ model: CLAUDE_MODELS.NARRATIVE, error: "network down" })
     );
+  });
+});
+
+describe("listClaudeModels", () => {
+  it("reads line, lifecycle, release date and the accepted thinking-off value", async () => {
+    const model = (id: string, disabled: boolean, betweenTools: boolean) => ({
+      id,
+      line: "sonnet",
+      lifecycle: "active",
+      created_at: "2026-12-01T00:00:00Z",
+      capabilities: {
+        thinking: {
+          types: {
+            disabled: { supported: disabled },
+            between_tools: { supported: betweenTools },
+          },
+        },
+      },
+    });
+    listMock.mockReturnValueOnce(
+      (async function* () {
+        yield model("a", false, true);
+        yield model("b", true, false);
+        yield model("c", false, false);
+        yield { ...model("d", true, false), lifecycle: "deprecated", capabilities: null };
+      })()
+    );
+
+    const models = await listClaudeModels("k");
+
+    expect(models.map((m) => [m.id, m.thinkingOff, m.active])).toEqual([
+      ["a", "between_tools", true],
+      ["b", "disabled", true],
+      ["c", null, true],
+      ["d", null, false],
+    ]);
+    expect(models[0]).toMatchObject({
+      line: "sonnet",
+      releasedAt: new Date("2026-12-01T00:00:00Z"),
+    });
+  });
+});
+
+describe("isTransientClaudeError", () => {
+  const apiError = (status: number) =>
+    Anthropic.APIError.generate(status, undefined, "x", new Headers());
+
+  it.each([401, 429, 500, 529])("treats HTTP %i as unrelated to the model", (status) => {
+    expect(isTransientClaudeError(apiError(status))).toBe(true);
+  });
+
+  it.each([400, 403, 404])("treats HTTP %i as the model rejecting the request", (status) => {
+    expect(isTransientClaudeError(apiError(status))).toBe(false);
+  });
+
+  it("separates connection failures from bad output", () => {
+    expect(isTransientClaudeError(new Anthropic.APIConnectionError({ message: "x" }))).toBe(true);
+    expect(isTransientClaudeError(new Error("empty response"))).toBe(false);
   });
 });
