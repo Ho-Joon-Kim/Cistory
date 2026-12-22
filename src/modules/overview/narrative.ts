@@ -76,6 +76,13 @@ export const NARRATIVE_MAX_TOKEN_PROBES = 2;
  * 회고문이 아닌 응답이므로 재시도 가능한 실패로 처리한다 — 종전에는 그대로
  * `ready`로 저장돼 dev DB의 2026-07, 2026-W31 회고문이 문장 중간에서 끝났다.
  */
+/** 새 모델의 시험 호출(modules/ai-models)도 이 값을 쓴다. */
+export const NARRATIVE_GENERATE_OPTIONS = {
+  maxTokens: 8000,
+  thinking: "adaptive",
+  effort: "medium",
+} as const;
+
 const NARRATIVE_COMPLETE_STOP_REASONS = new Set(["end_turn", "stop_sequence"]);
 
 /**
@@ -338,9 +345,7 @@ export function createNarrativeService(
       );
       const result = await ai.generateText({
         ...prompt,
-        maxTokens: 8000,
-        thinking: "adaptive",
-        effort: "medium",
+        ...NARRATIVE_GENERATE_OPTIONS,
       });
       if (!NARRATIVE_COMPLETE_STOP_REASONS.has(result.stopReason)) {
         throw new Error(`AI narrative did not finish cleanly (stop_reason: ${result.stopReason})`);

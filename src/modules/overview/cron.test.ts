@@ -20,9 +20,11 @@ vi.mock("./narrative", () => ({
   createDatabaseNarrativeStore: vi.fn(),
   createNarrativeService: vi.fn(() => ({ processAutoBatch: m.processAutoBatch })),
 }));
+vi.mock("@/modules/ai-models/resolve", () => ({
+  resolveClaudeModel: vi.fn(async () => ({ id: "test-model", thinkingOff: null })),
+}));
 vi.mock("@/lib/adapters/ai/claude", () => ({
   createClaudeAdapter: vi.fn(),
-  CLAUDE_MODELS: { COMMIT_SUMMARY: "claude-sonnet-5-5", NARRATIVE: "claude-opus-5-5" },
 }));
 
 describe("overview cron", () => {

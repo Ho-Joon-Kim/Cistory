@@ -2,17 +2,12 @@ import { and, asc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Database } from "@/db";
 import { accountRoles, transactions, users } from "@/db/schema";
-import {
-  CLAUDE_MODELS,
-  type ClaudeAdapter,
-  type ClaudeModel,
-  createClaudeAdapter,
-} from "@/lib/adapters/ai/claude";
+import { type ClaudeAdapter, createClaudeAdapter } from "@/lib/adapters/ai/claude";
 import { logger } from "@/lib/logger";
+import { resolveClaudeModel } from "@/modules/ai-models/resolve";
 import { EXPENSE_CATEGORIES, type ExpenseCategory, isExpenseCategory } from "./categories";
 import { accountRolesJoinOn, bucketSql } from "./classify";
 
-export const EXPENSE_CLASSIFIER_MODEL = CLAUDE_MODELS.EXPENSE_CLASSIFIER;
 const DEFAULT_BATCH_SIZE = 25;
 
 export interface ExpenseClassificationInput {
@@ -119,6 +114,11 @@ export async function classifyExpenses(
     effort: "low",
     outputSchema: OUTPUT_JSON_SCHEMA,
   });
+  // schema_enforcement_failed(5.6 이후)나 max_tokens로 끝난 응답은 스키마를
+  // 만족한다는 보장이 없다 — 우연히 파싱되더라도 쓰지 않는다.
+  if (result.stopReason !== "end_turn") {
+    throw new Error(`Expense classification did not finish (stop_reason: ${result.stopReason})`);
+  }
   const parsed = responseSchema.parse(extractJson(result.content));
   const requestedIds = new Set(items.map((item) => item.id));
   const seen = new Set<string>();
@@ -131,17 +131,10 @@ export async function classifyExpenses(
 }
 
 export class ExpenseCategoryService {
-  private ai: ClaudeAdapter;
-  private model: ClaudeModel;
-
   constructor(
     private db: Database,
-    anthropicApiKey: string,
-    model: ClaudeModel = EXPENSE_CLASSIFIER_MODEL
-  ) {
-    this.ai = createClaudeAdapter(anthropicApiKey, model);
-    this.model = model;
-  }
+    private anthropicApiKey: string
+  ) {}
 
   async processPendingForUser(userId: string, limit = 100): Promise<number> {
     const [user] = await this.db
@@ -173,12 +166,16 @@ export class ExpenseCategoryService {
       .orderBy(asc(transactions.transactedAt))
       .limit(Math.max(1, Math.min(limit, 500)));
 
+    if (pending.length === 0) return 0;
+
+    const model = await resolveClaudeModel(this.db, "EXPENSE_CLASSIFIER");
+    const ai = createClaudeAdapter(this.anthropicApiKey, model);
     let updated = 0;
     for (let offset = 0; offset < pending.length; offset += DEFAULT_BATCH_SIZE) {
       const batch = pending.slice(offset, offset + DEFAULT_BATCH_SIZE);
       let classifications: ExpenseClassification[];
       try {
-        classifications = await classifyExpenses(this.ai, batch);
+        classifications = await classifyExpenses(ai, batch);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         await this.db
@@ -211,7 +208,7 @@ export class ExpenseCategoryService {
             category: classification.category,
             categorySource: "ai",
             categoryConfidence: classification.confidence,
-            categoryModel: this.model,
+            categoryModel: model.id,
             categoryAttempts: sql`${transactions.categoryAttempts} + 1`,
             categoryError: null,
             categorizedAt: new Date(),
@@ -253,8 +250,7 @@ export class ExpenseCategoryService {
 
 export function createExpenseCategoryService(
   db: Database,
-  anthropicApiKey: string,
-  model?: ClaudeModel
+  anthropicApiKey: string
 ): ExpenseCategoryService {
-  return new ExpenseCategoryService(db, anthropicApiKey, model);
+  return new ExpenseCategoryService(db, anthropicApiKey);
 }

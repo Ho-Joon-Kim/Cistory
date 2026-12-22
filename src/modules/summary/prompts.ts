@@ -238,6 +238,18 @@ function getCommitTypeLabel(type: CommitType): string {
 /**
  * 프롬프트 템플릿 (간단 버전 - 컨텍스트 없이)
  */
+/**
+ * 커밋 요약의 생성 설정. 새 모델의 시험 호출(modules/ai-models)도 이 값을 쓴다.
+ * 짧은 정형 출력이라 사고가 필요 없어 끄기를 요청한다. 끌 수 없는 모델(Sonnet
+ * 5.6 이후)에서는 어댑터가 옵션을 빼고 thinking 몫을 maxTokens에 더하므로,
+ * 300은 항상 응답 몫이다. effort low는 추론 연산량 자체의 상한이다.
+ */
+export const COMMIT_SUMMARY_OPTIONS = {
+  maxTokens: 300,
+  thinking: "off",
+  effort: "low",
+} as const;
+
 export const SIMPLE_SYSTEM_PROMPT = `당신은 소프트웨어 개발 변경사항을 비개발자에게 설명하는 전문가입니다.
 기술 용어 없이 사용자 관점에서 변경사항을 한 문장으로 요약합니다.`;
 

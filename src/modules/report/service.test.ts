@@ -4,8 +4,10 @@ const { generateTextMock } = vi.hoisted(() => ({
   generateTextMock: vi.fn(),
 }));
 
+vi.mock("@/modules/ai-models/resolve", () => ({
+  resolveClaudeModel: vi.fn(async () => ({ id: "test-model", thinkingOff: null })),
+}));
 vi.mock("@/lib/adapters/ai/claude", () => ({
-  CLAUDE_MODELS: { NARRATIVE: "claude-opus-5-5" },
   createClaudeAdapter: vi.fn(() => ({ generateText: generateTextMock })),
 }));
 

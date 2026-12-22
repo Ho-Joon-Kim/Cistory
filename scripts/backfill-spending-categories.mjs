@@ -3,7 +3,8 @@
  *
  * Preview: yarn spending:backfill-categories
  * Apply:   yarn spending:backfill-categories --apply
- * Options: --limit=100 --batch-size=25 --user=<uuid> --model=claude-haiku-5-5
+ * Options: --limit=100 --batch-size=25 --user=<uuid> --model=<id>
+ *          (default: CLAUDE_MODEL_EXPENSE_CLASSIFIER, else the model the app currently uses)
  */
 
 import Anthropic from "@anthropic-ai/sdk";
@@ -24,7 +25,6 @@ const apply = args.has("--apply");
 const limit = Math.max(1, Math.min(Number(args.get("--limit") ?? 500), 5000));
 const batchSize = Math.max(1, Math.min(Number(args.get("--batch-size") ?? 25), 50));
 const userId = args.get("--user");
-const model = String(args.get("--model") ?? "claude-haiku-5-5");
 
 if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required");
 if (!process.env.ANTHROPIC_API_KEY) throw new Error("ANTHROPIC_API_KEY is required");
@@ -32,6 +32,17 @@ if (!process.env.ANTHROPIC_API_KEY) throw new Error("ANTHROPIC_API_KEY is requir
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 3 });
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY, timeout: 60_000 });
 const allowed = new Set(EXPENSE_CATEGORIES);
+const model = await resolveModel();
+
+// Same precedence as src/modules/ai-models/resolve.ts.
+async function resolveModel() {
+  const chosen = args.get("--model") ?? process.env.CLAUDE_MODEL_EXPENSE_CLASSIFIER?.trim();
+  if (chosen) return String(chosen);
+  const { rows } = await pool.query(
+    "SELECT model FROM ai_model_state WHERE workload = 'EXPENSE_CLASSIFIER'"
+  );
+  return rows[0]?.model ?? "claude-haiku-5-5";
+}
 
 function prompt(items) {
   return `한국의 개인 소비 거래를 분류하세요.

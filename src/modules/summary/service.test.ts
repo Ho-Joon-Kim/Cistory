@@ -7,8 +7,10 @@ const { generateTextMock, getCommitDiffMock } = vi.hoisted(() => ({
   getCommitDiffMock: vi.fn(),
 }));
 
+vi.mock("@/modules/ai-models/resolve", () => ({
+  resolveClaudeModel: vi.fn(async () => ({ id: "test-model", thinkingOff: null })),
+}));
 vi.mock("@/lib/adapters/ai/claude", () => ({
-  CLAUDE_MODELS: { COMMIT_SUMMARY: "claude-sonnet-5-5" },
   createClaudeAdapter: vi.fn(() => ({ generateText: generateTextMock })),
 }));
 

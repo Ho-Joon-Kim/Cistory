@@ -6,8 +6,10 @@ import { insertTestUser } from "@/db/testing/fixtures";
 import { useTransactionalDb } from "@/db/testing/transactional-db";
 
 const mocks = vi.hoisted(() => ({ generateText: vi.fn(), getCommitDiff: vi.fn() }));
+vi.mock("@/modules/ai-models/resolve", () => ({
+  resolveClaudeModel: vi.fn(async () => ({ id: "test-model", thinkingOff: null })),
+}));
 vi.mock("@/lib/adapters/ai/claude", () => ({
-  CLAUDE_MODELS: { COMMIT_SUMMARY: "test" },
   createClaudeAdapter: () => ({ generateText: mocks.generateText }),
 }));
 vi.mock("@/lib/adapters/vcs/github", () => ({

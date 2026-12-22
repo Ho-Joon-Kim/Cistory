@@ -12,6 +12,7 @@ import { getDb, syncJobs, users } from "@/db";
 import { maybeRefreshDataUsage } from "@/lib/data-usage";
 import { logger } from "@/lib/logger";
 import { type BootCatchUpJobs, runBootCatchUp, runTripDetection } from "@/lib/trip-detection-cron";
+import { registerClaudeModelRefreshTask } from "@/modules/ai-models/cron";
 import { compactPendingSamples } from "@/modules/health/compaction";
 import { createHealthSyncService } from "@/modules/health/service";
 import { registerHealthWebhookTask } from "@/modules/health/webhook-cron";
@@ -627,6 +628,7 @@ export async function reparseTodayNotifications() {
 let dataRecoveryTask: ReturnType<typeof registerDataRecoveryTask> | null = null;
 let healthWebhookTask: ReturnType<typeof registerHealthWebhookTask> = null;
 let protonPhotosTask: ReturnType<typeof registerProtonPhotosTask> | null = null;
+let claudeModelRefreshTask: ReturnType<typeof registerClaudeModelRefreshTask> | null = null;
 
 export function initializeCron() {
   if (isInitialized) {
@@ -656,6 +658,8 @@ export function initializeCron() {
   healthWebhookTask = registerHealthWebhookTask(cron.schedule, TZ);
   // Proton Drive Photos sync; also warms up the crypto runtime + NSFW model once.
   protonPhotosTask = registerProtonPhotosTask(cron.schedule, TZ);
+  // Moves each AI workload to the newest Claude model of its line once a probe passes.
+  claudeModelRefreshTask = registerClaudeModelRefreshTask(cron.schedule, TZ);
 
   cronTask = cron.schedule(
     CRON_SCHEDULE,
@@ -821,6 +825,8 @@ export async function stopCron() {
   healthWebhookTask = null;
   protonPhotosTask?.stop();
   protonPhotosTask = null;
+  claudeModelRefreshTask?.stop();
+  claudeModelRefreshTask = null;
   if (cronTask) {
     cronTask.stop();
     cronTask = null;

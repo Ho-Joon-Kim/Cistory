@@ -1,9 +1,10 @@
 import { sql } from "drizzle-orm";
 import type { ScheduledTask } from "node-cron";
 import { getDb } from "@/db";
-import { CLAUDE_MODELS, createClaudeAdapter } from "@/lib/adapters/ai/claude";
+import { createClaudeAdapter } from "@/lib/adapters/ai/claude";
 import { logger } from "@/lib/logger";
 import { toLocalDateString } from "@/lib/utils";
+import { resolveClaudeModel } from "@/modules/ai-models/resolve";
 import { createDatabaseNarrativeStore, createNarrativeService } from "./narrative";
 import { type LocationCompletedWindow, runOverviewPrecompute } from "./precompute";
 
@@ -61,10 +62,11 @@ export async function generateOverviewNarratives() {
   if (!apiKey) return { skipped: true, claimed: 0, generated: 0, failed: 0 };
 
   try {
+    const model = await resolveClaudeModel(getDb(), "NARRATIVE");
     const service = createNarrativeService(
       createDatabaseNarrativeStore(getDb()),
-      createClaudeAdapter(apiKey, CLAUDE_MODELS.NARRATIVE, 120_000),
-      CLAUDE_MODELS.NARRATIVE
+      createClaudeAdapter(apiKey, model, 120_000),
+      model.id
     );
     const result = await service.processAutoBatch();
     if (result.claimed > 0) logger.info("[Cron] Overview narratives processed", { ...result });
